@@ -54,9 +54,10 @@ jobs:
               "NSMicrophoneUsageDescription",
               "NSLocalNetworkUsageDescription",
               "NSBonjourServices",
-              "UILaunchScreen",
           ]
           missing = [k for k in required if not p.get(k)]
+          if "UILaunchScreen" not in p:
+              missing.append("UILaunchScreen")
           if missing:
               print("ERROR: Missing required Info.plist keys:", missing)
               sys.exit(1)
