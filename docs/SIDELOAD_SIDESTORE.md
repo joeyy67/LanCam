@@ -68,3 +68,21 @@ Free Apple ID certificates last **7 days**. To make your iPhone refresh SideStor
 > - Free Apple IDs allow up to **3 active sideloaded apps** (SideStore counts as 1, LanCam counts as 1, leaving 1 slot free) and up to 10 App IDs per rolling week. LanCam uses only **1 App ID** (no extensions or restricted entitlements).
 > - Turn **Off** *Settings → App Store → Offload Unused Apps* so iOS never offloads your sideloaded apps or VPN utility.
 > - If a refresh ever fails after 7 days (for example, if your phone was off Wi-Fi for a whole week), just plug your iPhone into your PC and reinstall SideStore via `iloader` (your LanCam settings are preserved as long as you don't delete the app).
+
+---
+
+## Troubleshooting
+
+### Sign-in fails with `ADI native error (-45063)` or `HTTP 503`
+Apple server changes in late 2026 broke SideStore's default On-Device Anisette. Fix it in SideStore:
+
+1. **Settings → User Customizations → On-Device Anisette:** turn **OFF**, then force-close and reopen SideStore.
+2. **Settings → Anisette Servers:** select **`https://mac-ani.jkcoxson.com`** (*JKcoxson Mac Server*) and turn **Enable Auto Rotation** **OFF**.
+3. **Settings → User Customizations → Anisette Client Configuration** *(Interactive tab)*:
+   - Scroll to **Remote Server Sync** → tap **Fetch** → tap **Save as Overrides**.
+   - Scroll back to the top, tap **Client Info** (`X-Mme-Client-Info`), and set it to:
+     ```text
+     <MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>
+     ```
+   - Scroll down past the text fields and tap **Save Overrides**.
+4. Back in **User Customizations**, tap **Reset `adi.pb`** (keep **"Keep header customizations"** checked), force-close and reopen SideStore, run **Developer Options → Start EMProxy**, and sign in again.
