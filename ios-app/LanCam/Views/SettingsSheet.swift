@@ -180,6 +180,24 @@ struct SettingsSheet: View {
                         }
                     }
 
+                    Picker("Mic Processing", selection: Binding(
+                        get: { settings.audioInputProfile },
+                        set: { settings.audioInputProfile = $0; engine.applyAudioHardwareSettings() }
+                    )) {
+                        ForEach(AudioInputProfile.allCases) { profile in
+                            Text(profile.rawValue).tag(profile)
+                        }
+                    }
+
+                    Picker("Microphone Capsule", selection: Binding(
+                        get: { settings.micCapsule },
+                        set: { settings.micCapsule = $0; engine.applyAudioHardwareSettings() }
+                    )) {
+                        ForEach(MicCapsuleChoice.allCases) { capsule in
+                            Text(capsule.rawValue).tag(capsule)
+                        }
+                    }
+
                     VStack(alignment: .leading) {
                         HStack {
                             Text("Mic Gain")
@@ -196,7 +214,7 @@ struct SettingsSheet: View {
                 } header: {
                     Text("Audio Stream (48 kHz)")
                 } footer: {
-                    Text("Use Lossless PCM (0.77 Mbps) for zero-compression studio mic audio (~10 ms chunks), or tune AAC-LC from 0.13 to 0.32 Mbps (128–320 kbps). Note: Discord's Krisp/Noise Suppression also compresses mic audio if enabled in Vesktop.")
+                    Text("Studio Raw (No DSP) disables iOS auto-gain/compression for natural 48 kHz studio audio; try Bottom (Main Voice) if the phone sits on a desk stand. Hardware capture is locked to 48 kHz with mastering-grade resampling fallback.")
                 }
 
                 // MARK: - Camera Optics & Transforms

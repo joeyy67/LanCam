@@ -42,6 +42,23 @@ enum AudioCodecMode: String, CaseIterable, Identifiable {
     var wireCodec: String { isPCM ? "pcm_s16le" : "aac" }
 }
 
+enum AudioInputProfile: String, CaseIterable, Identifiable {
+    case studioRaw = "Studio Raw (No DSP)"
+    case videoMic = "Video Mic (iOS DSP)"
+
+    var id: String { rawValue }
+    var isStudioRaw: Bool { self == .studioRaw }
+}
+
+enum MicCapsuleChoice: String, CaseIterable, Identifiable {
+    case auto = "Auto (Match Camera)"
+    case bottom = "Bottom (Main Voice)"
+    case front = "Front (Screen Side)"
+    case back = "Back (Camera Side)"
+
+    var id: String { rawValue }
+}
+
 enum AudioQualityPreset: String, CaseIterable, Identifiable {
     case aac128 = "AAC 128k"
     case aac192 = "AAC 192k"
@@ -146,7 +163,9 @@ final class AppSettings: ObservableObject {
 
     @AppStorage("audioEnabled") var audioEnabled: Bool = true
     @AppStorage("audioQuality") var audioQualityRaw: String = AudioQualityPreset.aac192.rawValue
-    @AppStorage("audioCodecMode") var audioCodecModeRaw: String = AudioCodecMode.aac.rawValue
+    @AppStorage("audioCodecMode") var audioCodecModeRaw: String = AudioCodecMode.pcm.rawValue
+    @AppStorage("audioInputProfile") var audioInputProfileRaw: String = AudioInputProfile.studioRaw.rawValue
+    @AppStorage("micCapsule") var micCapsuleRaw: String = MicCapsuleChoice.auto.rawValue
     @AppStorage("audioBitrateKbps") var audioBitrateKbps: Double = 256.0
     @AppStorage("micGain") var micGain: Double = 1.0
 
@@ -185,8 +204,18 @@ final class AppSettings: ObservableObject {
     }
 
     var audioCodecMode: AudioCodecMode {
-        get { AudioCodecMode(rawValue: audioCodecModeRaw) ?? .aac }
+        get { AudioCodecMode(rawValue: audioCodecModeRaw) ?? .pcm }
         set { audioCodecModeRaw = newValue.rawValue; objectWillChange.send() }
+    }
+
+    var audioInputProfile: AudioInputProfile {
+        get { AudioInputProfile(rawValue: audioInputProfileRaw) ?? .studioRaw }
+        set { audioInputProfileRaw = newValue.rawValue; objectWillChange.send() }
+    }
+
+    var micCapsule: MicCapsuleChoice {
+        get { MicCapsuleChoice(rawValue: micCapsuleRaw) ?? .auto }
+        set { micCapsuleRaw = newValue.rawValue; objectWillChange.send() }
     }
 
     var effectiveAudioBitrateKbps: Int {

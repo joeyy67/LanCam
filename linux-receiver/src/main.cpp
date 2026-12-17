@@ -222,8 +222,9 @@ void run_http_status_server(int http_port, Stats* stats) {
 
 struct AudioJob {
     std::vector<uint8_t> data;
-    bool is_pcm;
-    bool is_stereo;
+    bool is_pcm = false;
+    bool is_stereo = false;
+    bool reset_stream = false;
 };
 
 class AudioWorker {
@@ -241,15 +242,24 @@ public:
         if (thread_.joinable()) thread_.join();
     }
 
+    void reset_session() {
+        std::lock_guard<std::mutex> lk(mu_);
+        queue_.clear();
+        queue_.push_back(AudioJob{{}, false, false, true});
+        cv_.notify_one();
+    }
+
     void push(std::vector<uint8_t>&& payload, bool is_pcm, bool is_stereo) {
         std::lock_guard<std::mutex> lk(mu_);
-        // Cap audio queue at 12 packets (~250 ms max) so latency never drifts
-        if (queue_.size() >= 12) {
-            queue_.pop_front();
-            std::lock_guard<std::mutex> slk(stats_.mu);
-            stats_.dropped_frames++;
+        // Cap audio queue at 16 packets (~160 ms PCM / ~340 ms AAC) so latency never drifts
+        if (queue_.size() >= 16) {
+            if (!queue_.front().reset_stream) {
+                queue_.pop_front();
+                std::lock_guard<std::mutex> slk(stats_.mu);
+                stats_.dropped_frames++;
+            }
         }
-        queue_.push_back(AudioJob{std::move(payload), is_pcm, is_stereo});
+        queue_.push_back(AudioJob{std::move(payload), is_pcm, is_stereo, false});
         cv_.notify_one();
     }
 
@@ -263,6 +273,10 @@ private:
                 if (stop_ && queue_.empty()) break;
                 job = std::move(queue_.front());
                 queue_.pop_front();
+            }
+            if (job.reset_stream) {
+                out_.reset();
+                continue;
             }
             bool ok = out_.handle_packet(job.data.data(), job.data.size(), job.is_pcm, job.is_stereo);
             std::lock_guard<std::mutex> slk(stats_.mu);
@@ -536,6 +550,7 @@ int main(int argc, char** argv) {
 
         configure_low_latency_socket(client_fd);
         video_worker.reset_session();
+        audio_worker.reset_session();
 
         {
             std::lock_guard<std::mutex> lk(stats.mu);
@@ -648,6 +663,7 @@ int main(int argc, char** argv) {
         ::close(client_fd);
         std::cout << "[lancam] Client disconnected (" << ip_buf << ")\n";
         video_worker.reset_session(true);
+        audio_worker.reset_session();
 
         {
             std::lock_guard<std::mutex> lk(stats.mu);

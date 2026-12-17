@@ -56,6 +56,10 @@ final class CameraEngine: NSObject, ObservableObject {
         self.previewRenderer = MetalPreviewRenderer(device: processor.mtlDevice, ciContext: processor.ciContext)
         super.init()
 
+        // CRITICAL: Prevent AVCaptureSession from overwriting our AVAudioSession
+        // (by default iOS resets category/mode and drops sample rate from 48 kHz to 44.1 kHz).
+        session.automaticallyConfiguresApplicationAudioSession = false
+
         syncHotConfig()
         wireCallbacks()
     }
@@ -145,8 +149,13 @@ final class CameraEngine: NSObject, ObservableObject {
         telemetry.refreshDeviceHealth()
 
         if hasStarted && permissionsGranted {
+            let lens = settings.cameraLens
+            let profile = settings.audioInputProfile
+            let capsule = settings.micCapsule
             sessionQueue.async { [weak self] in
                 guard let self else { return }
+                self.session.automaticallyConfiguresApplicationAudioSession = false
+                self.configureAudioSession(lens: lens, profile: profile, capsule: capsule)
                 if !self.session.isRunning && self.videoInput != nil {
                     self.session.startRunning()
                 }
@@ -294,6 +303,21 @@ final class CameraEngine: NSObject, ObservableObject {
             gain: settings.micGain
         )
         streamClient.updateHello(buildHelloPayload())
+    }
+
+    @MainActor
+    func applyAudioHardwareSettings() {
+        let lens = settings.cameraLens
+        let profile = settings.audioInputProfile
+        let capsule = settings.micCapsule
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.configureAudioSession(lens: lens, profile: profile, capsule: capsule)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.streamClient.updateHello(self.buildHelloPayload())
+            }
+        }
     }
 
     @MainActor
@@ -510,6 +534,7 @@ final class CameraEngine: NSObject, ObservableObject {
         let swapped = (turns % 2 == 1) != baseIsPortrait
         let w = swapped ? settings.resolution.height : settings.resolution.width
         let h = swapped ? settings.resolution.width : settings.resolution.height
+        let actualHz = Int(AVAudioSession.sharedInstance().sampleRate.rounded())
         return HelloConfigPayload(
             device: UIDevice.current.name,
             video_codec: settings.videoCodec.wireName,
@@ -520,6 +545,7 @@ final class CameraEngine: NSObject, ObservableObject {
             audio_enabled: settings.audioEnabled,
             audio_codec: settings.audioCodecMode.wireCodec,
             audio_sample_rate: 48000,
+            audio_capture_hz: actualHz > 0 ? actualHz : audioEncoder.actualInputSampleRate,
             audio_channels: 1,
             audio_bitrate_kbps: settings.effectiveAudioBitrateKbps
         )
@@ -552,15 +578,62 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
-    private func configureAudioSession() {
+    private func configureAudioSession(lens: CameraLensChoice,
+                                       profile: AudioInputProfile,
+                                       capsule: MicCapsuleChoice) {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
         let audioSession = AVAudioSession.sharedInstance()
         do {
-            // .videoRecording selects iPhone's camera-matched beamformed mic array & studio preamp at 48 kHz
-            try audioSession.setCategory(.playAndRecord, mode: .videoRecording, options: [.mixWithOthers, .defaultToSpeaker])
+            // Dedicated .record category (no playback/AEC interference, no .mixWithOthers 44.1 kHz lock,
+            // no Bluetooth HFP 8 kHz downgrade).
+            // .measurement = Studio Raw (linear preamp, zero iOS AGC/compression/beamforming artifacts).
+            // .videoRecording = Apple's camera-matched tuning with mild ambient wind/noise reduction.
+            let mode: AVAudioSession.Mode = profile.isStudioRaw ? .measurement : .videoRecording
+            try audioSession.setCategory(.record, mode: mode, options: [])
             try audioSession.setPreferredSampleRate(48_000.0)
-            try audioSession.setPreferredIOBufferDuration(0.005) // 5 ms hardware buffer for minimal latency
+            try audioSession.setPreferredIOBufferDuration(0.005) // 5 ms hardware buffer
             try audioSession.setActive(true)
+
+            // Select exact built-in microphone capsule & polar pattern (iPhone 12 has Front/Back/Bottom mics)
+            if let builtInMic = audioSession.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+                try? audioSession.setPreferredInput(builtInMic)
+                if let sources = builtInMic.dataSources, !sources.isEmpty {
+                    let desiredOrientation: AVAudioSession.Orientation
+                    switch capsule {
+                    case .auto:
+                        desiredOrientation = (lens == .front) ? .front : .back
+                    case .bottom:
+                        desiredOrientation = .bottom
+                    case .front:
+                        desiredOrientation = .front
+                    case .back:
+                        desiredOrientation = .back
+                    }
+
+                    let chosenSource = sources.first(where: { $0.orientation == desiredOrientation })
+                        ?? sources.first(where: { $0.orientation == .bottom })
+                        ?? sources.first
+
+                    if let ds = chosenSource {
+                        if let supported = ds.supportedPolarPatterns, !supported.isEmpty {
+                            if profile.isStudioRaw {
+                                if supported.contains(.omnidirectional) {
+                                    try? ds.setPreferredPolarPattern(.omnidirectional)
+                                }
+                            } else {
+                                if supported.contains(.subcardioid) {
+                                    try? ds.setPreferredPolarPattern(.subcardioid)
+                                } else if supported.contains(.cardioid) {
+                                    try? ds.setPreferredPolarPattern(.cardioid)
+                                } else if supported.contains(.omnidirectional) {
+                                    try? ds.setPreferredPolarPattern(.omnidirectional)
+                                }
+                            }
+                        }
+                        try? builtInMic.setPreferredDataSource(ds)
+                    }
+                }
+            }
         } catch {}
     }
 
@@ -573,13 +646,16 @@ final class CameraEngine: NSObject, ObservableObject {
         let isHEVC = settings.videoCodec.isHEVC
         let stabChoice = settings.stabilization
         let audioIsPCM = settings.audioCodecMode.isPCM
+        let audioProfile = settings.audioInputProfile
+        let micCapsule = settings.micCapsule
         let audioBitrateKbps = settings.effectiveAudioBitrateKbps
         let micGain = settings.micGain
         let desiredOrientation = currentVideoOrientation()
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.configureAudioSession()
+            self.session.automaticallyConfiguresApplicationAudioSession = false
+            self.configureAudioSession(lens: lens, profile: audioProfile, capsule: micCapsule)
 
             self.session.beginConfiguration()
             self.session.sessionPreset = .inputPriority

@@ -91,6 +91,7 @@ struct HelloConfigPayload: Codable {
     let audio_enabled: Bool
     let audio_codec: String
     let audio_sample_rate: Int
+    let audio_capture_hz: Int
     let audio_channels: Int
     let audio_bitrate_kbps: Int
 }

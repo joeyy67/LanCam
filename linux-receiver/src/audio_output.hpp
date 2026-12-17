@@ -22,6 +22,7 @@ public:
 
     // Initializes PulseAudio/PipeWire playback stream to virtual mic sink.
     bool init();
+    void reset();
     void close();
 
     // Processes an incoming audio packet (either AAC-LC ADTS or raw PCM S16LE).
@@ -46,6 +47,8 @@ private:
     int last_rate_ = 0;
     int last_channels_ = 0;
     AVSampleFormat last_fmt_ = AV_SAMPLE_FMT_NONE;
+    bool has_last_mode_ = false;
+    bool last_was_pcm_ = false;
 
     std::vector<int16_t> out_pcm_;
 };

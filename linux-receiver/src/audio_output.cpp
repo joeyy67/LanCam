@@ -33,15 +33,15 @@ bool AudioOutput::init() {
     ss.rate = OUT_SAMPLE_RATE;
     ss.channels = OUT_CHANNELS;
 
-    // Smooth low-latency 60 ms target buffer on PipeWire.
-    // Note: each AAC-LC 48 kHz packet is 1024 frames (21.33 ms = 4096 bytes), so tlength
-    // must comfortably exceed 21.33 ms + Wi-Fi jitter to prevent underrun clicks/choppiness.
-    const uint32_t bytes_per_20ms = static_cast<uint32_t>(OUT_SAMPLE_RATE * OUT_CHANNELS * sizeof(int16_t) / 50);
+    // Smooth low-latency 40 ms target buffer on PipeWire with 10 ms prebuf.
+    // Matches 10 ms Lossless PCM chunks and 21.33 ms AAC-LC frames cleanly without
+    // triggering long 40 ms re-buffering pauses on minor Wi-Fi jitter.
+    const uint32_t bytes_per_10ms = static_cast<uint32_t>(OUT_SAMPLE_RATE * OUT_CHANNELS * sizeof(int16_t) / 100);
     pa_buffer_attr attr{};
-    attr.maxlength = bytes_per_20ms * 8;  // 160 ms cap
-    attr.tlength   = bytes_per_20ms * 3;  // 60 ms target (~2.8 AAC frames)
-    attr.prebuf    = bytes_per_20ms * 2;  // 40 ms prebuffer
-    attr.minreq    = bytes_per_20ms;      // 20 ms request quantum
+    attr.maxlength = bytes_per_10ms * 12; // 120 ms cap
+    attr.tlength   = bytes_per_10ms * 4;  // 40 ms target
+    attr.prebuf    = bytes_per_10ms;      // 10 ms prebuffer (fast recovery)
+    attr.minreq    = bytes_per_10ms;      // 10 ms request quantum
     attr.fragsize  = static_cast<uint32_t>(-1);
 
     int error = 0;
@@ -62,8 +62,27 @@ bool AudioOutput::init() {
     }
 
     std::cout << "[audio] Connected to PipeWire/PulseAudio sink '" << sink_name_
-              << "' (48000 Hz stereo S16LE, 60ms jitter buffer)\n";
+              << "' (48000 Hz stereo S16LE, 40ms jitter buffer)\n";
     return true;
+}
+
+void AudioOutput::reset() {
+    if (swr_) {
+        swr_free(&swr_);
+        swr_ = nullptr;
+    }
+    if (aac_ctx_) {
+        avcodec_free_context(&aac_ctx_);
+        aac_ctx_ = nullptr;
+    }
+    if (pa_) {
+        int error = 0;
+        pa_simple_flush(pa_, &error);
+    }
+    last_rate_ = 0;
+    last_channels_ = 0;
+    last_fmt_ = AV_SAMPLE_FMT_NONE;
+    has_last_mode_ = false;
 }
 
 void AudioOutput::close() {
@@ -82,6 +101,7 @@ void AudioOutput::close() {
     last_rate_ = 0;
     last_channels_ = 0;
     last_fmt_ = AV_SAMPLE_FMT_NONE;
+    has_last_mode_ = false;
 }
 
 bool AudioOutput::ensure_aac_decoder() {
@@ -155,6 +175,22 @@ bool AudioOutput::write_stereo_s16(const int16_t* samples, size_t frame_count) {
 bool AudioOutput::handle_packet(const uint8_t* data, size_t size, bool is_pcm, bool is_stereo) {
     if (!data || size == 0) return false;
     if (!pa_ && !init()) return false;
+
+    if (has_last_mode_ && last_was_pcm_ != is_pcm) {
+        if (aac_ctx_) {
+            avcodec_free_context(&aac_ctx_);
+            aac_ctx_ = nullptr;
+        }
+        if (swr_) {
+            swr_free(&swr_);
+            swr_ = nullptr;
+        }
+        last_rate_ = 0;
+        last_channels_ = 0;
+        last_fmt_ = AV_SAMPLE_FMT_NONE;
+    }
+    has_last_mode_ = true;
+    last_was_pcm_ = is_pcm;
 
     if (is_pcm) {
         // Raw 48 kHz signed 16-bit little-endian PCM

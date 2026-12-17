@@ -2,28 +2,51 @@ import AudioToolbox
 import CoreMedia
 import Foundation
 
-/// High-bitrate hardware AudioToolbox AAC-LC (128/192/256/320 kbps) + Lossless 48 kHz PCM encoder.
+/// Studio-grade 48 kHz AudioToolbox AAC-LC (128–320 kbps) + Lossless PCM encoder.
+/// Guarantees exact 48,000 Hz output (with mastering-grade CoreAudio resampling if iOS
+/// hardware ever delivers another rate), transparent DC blocking, and soft-knee peak limiting.
 final class AudioEncoder {
     var onEncodedAudio: ((Data, Bool, Bool) -> Void)? // (payload, isPCM, isStereo)
     var onAudioLevel: ((Float) -> Void)?               // dBFS (-60 .. 0)
 
+    static let outputSampleRate: Double = 48_000.0
     private static let noMoreDataStatus: OSStatus = 0x6E6F_6461 // 'noda'
 
-    private var isPCMMode: Bool = false
+    private var isPCMMode: Bool = true
     private var targetBitrateBps: UInt32 = 256_000
     private var gain: Float = 1.0
+
+    // Optional mastering-grade Float32 resampler (only active if hardware capture != 48 kHz)
+    private var resampler: AudioConverterRef?
+    private var resamplerSrcRate: Double = 0
+    private var resamplerChannels: UInt32 = 0
+    private var resampleOutBuf: [Float] = []
+
+    // AAC-LC hardware encoder (always configured at exact 48,000 Hz)
     private var converter: AudioConverterRef?
     private var configuredRate: Double = 0
     private var configuredChannels: UInt32 = 0
     private var configuredBitrate: UInt32 = 0
 
-    // Accumulation buffer of interleaved Int16 PCM samples
+    // Per-channel 20 Hz DC-blocking high-pass filter state (at 48 kHz)
+    private var dcPrevIn: [Float] = [0, 0]
+    private var dcPrevOut: [Float] = [0, 0]
+
+    // Accumulation buffer of interleaved 48 kHz Int16 PCM samples
     private var pcmRing: [Int16] = []
     private var encodeScratch: [Int16] = []
     private var aacOutBuf = [UInt8](repeating: 0, count: 4096)
 
+    private var lastObservedInputRate: Double = 48_000.0
     private let lock = NSLock()
     private var lastLevelReportUs: UInt64 = 0
+
+    var actualInputSampleRate: Int {
+        lock.lock()
+        let r = Int(lastObservedInputRate.rounded())
+        lock.unlock()
+        return r
+    }
 
     deinit {
         invalidate()
@@ -37,7 +60,7 @@ final class AudioEncoder {
         self.targetBitrateBps = clampedBps
         self.gain = Float(max(0.25, min(3.0, gain)))
         if changed {
-            teardownConverterLocked()
+            teardownAACLocked()
             pcmRing.removeAll(keepingCapacity: true)
         }
         lock.unlock()
@@ -45,8 +68,11 @@ final class AudioEncoder {
 
     func invalidate() {
         lock.lock()
-        teardownConverterLocked()
+        teardownAACLocked()
+        teardownResamplerLocked()
         pcmRing.removeAll(keepingCapacity: false)
+        dcPrevIn = [0, 0]
+        dcPrevOut = [0, 0]
         lock.unlock()
     }
 
@@ -57,7 +83,7 @@ final class AudioEncoder {
         }
         let asbd = asbdPtr.pointee
         let channels = max(UInt32(1), min(UInt32(2), asbd.mChannelsPerFrame))
-        let sampleRate = asbd.mSampleRate > 0 ? asbd.mSampleRate : 48_000.0
+        let sampleRate = asbd.mSampleRate > 0 ? asbd.mSampleRate : Self.outputSampleRate
 
         var blockBuffer: CMBlockBuffer?
         var bufferListSize = 0
@@ -99,15 +125,8 @@ final class AudioEncoder {
         let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         let bitsPerChannel = asbd.mBitsPerChannel
 
-        lock.lock()
-        let currentGain = self.gain
-        let currentIsPCM = self.isPCMMode
-        let currentTargetBps = self.targetBitrateBps
-        lock.unlock()
-
-        var samples: [Int16] = []
-        var sumSq: Double = 0
-
+        // Step 1: Decode raw capture buffer into interleaved normalized Float32 [-1, 1]
+        var floatSamples: [Float] = []
         if isNonInterleaved && audioBuffers.count >= Int(channels) && channels == 2 {
             guard let ptr0 = audioBuffers[0].mData,
                   let ptr1 = audioBuffers[1].mData,
@@ -118,25 +137,19 @@ final class AudioEncoder {
                 let frames = byteCount / MemoryLayout<Float>.size
                 let f0 = ptr0.assumingMemoryBound(to: Float.self)
                 let f1 = ptr1.assumingMemoryBound(to: Float.self)
-                samples = [Int16](repeating: 0, count: frames * 2)
+                floatSamples = [Float](repeating: 0, count: frames * 2)
                 for i in 0..<frames {
-                    let v0 = max(-1.0, min(1.0, f0[i] * currentGain))
-                    let v1 = max(-1.0, min(1.0, f1[i] * currentGain))
-                    sumSq += Double(v0 * v0 + v1 * v1)
-                    samples[i * 2] = Int16(v0 * 32767.0)
-                    samples[i * 2 + 1] = Int16(v1 * 32767.0)
+                    floatSamples[i * 2] = f0[i]
+                    floatSamples[i * 2 + 1] = f1[i]
                 }
             } else if bitsPerChannel == 16 {
                 let frames = byteCount / MemoryLayout<Int16>.size
                 let i0 = ptr0.assumingMemoryBound(to: Int16.self)
                 let i1 = ptr1.assumingMemoryBound(to: Int16.self)
-                samples = [Int16](repeating: 0, count: frames * 2)
+                floatSamples = [Float](repeating: 0, count: frames * 2)
                 for i in 0..<frames {
-                    let v0 = max(-1.0, min(1.0, (Float(i0[i]) / 32768.0) * currentGain))
-                    let v1 = max(-1.0, min(1.0, (Float(i1[i]) / 32768.0) * currentGain))
-                    sumSq += Double(v0 * v0 + v1 * v1)
-                    samples[i * 2] = Int16(v0 * 32767.0)
-                    samples[i * 2 + 1] = Int16(v1 * 32767.0)
+                    floatSamples[i * 2] = Float(i0[i]) / 32768.0
+                    floatSamples[i * 2 + 1] = Float(i1[i]) / 32768.0
                 }
             } else {
                 return
@@ -148,49 +161,83 @@ final class AudioEncoder {
                 return
             }
             if isFloat && bitsPerChannel == 32 {
-                let sampleCount = Int(firstBuf.mDataByteSize) / MemoryLayout<Float>.size
+                let count = Int(firstBuf.mDataByteSize) / MemoryLayout<Float>.size
                 let fPtr = dataPtr.assumingMemoryBound(to: Float.self)
-                samples = [Int16](repeating: 0, count: sampleCount)
-                for i in 0..<sampleCount {
-                    let v = max(-1.0, min(1.0, fPtr[i] * currentGain))
-                    sumSq += Double(v * v)
-                    samples[i] = Int16(v * 32767.0)
-                }
+                floatSamples = Array(UnsafeBufferPointer(start: fPtr, count: count))
             } else if !isFloat && bitsPerChannel == 32 {
-                let sampleCount = Int(firstBuf.mDataByteSize) / MemoryLayout<Int32>.size
+                let count = Int(firstBuf.mDataByteSize) / MemoryLayout<Int32>.size
                 let iPtr = dataPtr.assumingMemoryBound(to: Int32.self)
-                samples = [Int16](repeating: 0, count: sampleCount)
-                for i in 0..<sampleCount {
-                    let v = max(-1.0, min(1.0, (Float(iPtr[i]) / 2_147_483_648.0) * currentGain))
-                    sumSq += Double(v * v)
-                    samples[i] = Int16(v * 32767.0)
+                floatSamples = [Float](repeating: 0, count: count)
+                for i in 0..<count {
+                    floatSamples[i] = Float(iPtr[i]) / 2_147_483_648.0
                 }
             } else {
-                let sampleCount = Int(firstBuf.mDataByteSize) / MemoryLayout<Int16>.size
+                let count = Int(firstBuf.mDataByteSize) / MemoryLayout<Int16>.size
                 let iPtr = dataPtr.assumingMemoryBound(to: Int16.self)
-                samples = [Int16](repeating: 0, count: sampleCount)
-                for i in 0..<sampleCount {
-                    let norm = max(-1.0, min(1.0, (Float(iPtr[i]) / 32768.0) * currentGain))
-                    sumSq += Double(norm * norm)
-                    samples[i] = Int16(norm * 32767.0)
+                floatSamples = [Float](repeating: 0, count: count)
+                for i in 0..<count {
+                    floatSamples[i] = Float(iPtr[i]) / 32768.0
                 }
             }
         }
-
-        guard !samples.isEmpty else { return }
-        reportLevelIfDue(rms: sqrt(sumSq / Double(max(1, samples.count))))
+        guard !floatSamples.isEmpty else { return }
 
         lock.lock()
+        lastObservedInputRate = sampleRate
+        let currentGain = self.gain
+        let currentIsPCM = self.isPCMMode
+        let currentTargetBps = self.targetBitrateBps
+
+        // Step 2: Guarantee exact 48,000 Hz output (zero-cost passthrough if already 48 kHz;
+        // mastering-grade CoreAudio polyphase resampling if iOS ever captures at 44.1 kHz, etc.)
+        let float48k: [Float]
+        if abs(sampleRate - Self.outputSampleRate) > 1.0 {
+            float48k = resampleTo48kLocked(floatSamples, srcRate: sampleRate, channels: channels)
+        } else {
+            teardownResamplerLocked()
+            float48k = floatSamples
+        }
+
+        guard !float48k.isEmpty else {
+            lock.unlock()
+            return
+        }
+
+        // Step 3: Transparent 20 Hz DC blocker + gain + soft-knee peak limiter + IEEE-rounded Int16
+        let chCount = Int(channels)
+        let frames48k = float48k.count / chCount
+        var samples = [Int16](repeating: 0, count: frames48k * chCount)
+        var sumSq: Double = 0
+        let dcR: Float = 0.9974 // ~20 Hz cutoff at 48 kHz
+
+        for f in 0..<frames48k {
+            for c in 0..<chCount {
+                let idx = f * chCount + c
+                let x = float48k[idx]
+                let y = x - dcPrevIn[c] + dcR * dcPrevOut[c]
+                dcPrevIn[c] = x
+                dcPrevOut[c] = y
+
+                let gained = y * currentGain
+                let limited = Self.softLimit(gained)
+                sumSq += Double(limited * limited)
+                let scaled = (limited * 32767.0).rounded()
+                samples[idx] = Int16(max(-32768.0, min(32767.0, scaled)))
+            }
+        }
+
         pcmRing.append(contentsOf: samples)
-        // Bound ring buffer to ~0.5 s max so audio never accumulates stale latency
-        let maxRingSamples = Int(sampleRate * 0.5) * Int(channels)
+        // Bound ring buffer to ~0.4 s max so audio never accumulates stale latency
+        let maxRingSamples = Int(Self.outputSampleRate * 0.4) * chCount
         if pcmRing.count > maxRingSamples {
             pcmRing.removeFirst(pcmRing.count - maxRingSamples)
         }
 
+        let rms = sqrt(sumSq / Double(max(1, samples.count)))
+
         if currentIsPCM {
-            // Send low-latency 10 ms chunks (480 frames @ 48 kHz)
-            let chunkSamples = 480 * Int(channels)
+            // Send exact low-latency 10 ms chunks (480 frames @ 48,000 Hz = exact 768.0 kbps mono)
+            let chunkSamples = 480 * chCount
             while pcmRing.count >= chunkSamples {
                 let chunk = Array(pcmRing.prefix(chunkSamples))
                 pcmRing.removeFirst(chunkSamples)
@@ -201,17 +248,17 @@ final class AudioEncoder {
                 lock.lock()
             }
             lock.unlock()
+            reportLevelIfDue(rms: rms)
             return
         }
 
         // AAC-LC requires 1024-frame blocks plus lookahead (~1024 frames) for MDCT overlap.
-        // Keeping >= 2048 frames buffered avoids spurious EOF/underrun artifacts in AudioConverter.
-        ensureAACConverterLocked(sampleRate: sampleRate, channels: channels, bitrate: currentTargetBps)
-        let minBufferedSamples = 2048 * Int(channels)
+        ensureAACConverterLocked(channels: channels, bitrate: currentTargetBps)
+        let minBufferedSamples = 2048 * chCount
         while pcmRing.count >= minBufferedSamples {
-            let chunkCount = min(pcmRing.count, 4096 * Int(channels))
+            let chunkCount = min(pcmRing.count, 4096 * chCount)
             encodeScratch = Array(pcmRing.prefix(chunkCount))
-            let (adts, consumedSamples) = encodeOneAACFrameLocked(sampleRate: sampleRate, channels: channels)
+            let (adts, consumedSamples) = encodeOneAACFrameLocked(channels: channels)
             guard consumedSamples > 0 else { break }
             pcmRing.removeFirst(min(consumedSamples, pcmRing.count))
             if let adts {
@@ -222,9 +269,21 @@ final class AudioEncoder {
             }
         }
         lock.unlock()
+        reportLevelIfDue(rms: rms)
     }
 
-    // MARK: - Private
+    // MARK: - Private DSP & Resampling
+
+    /// Completely linear/transparent below ±0.85 (-1.4 dBFS); smooth tanh saturation above
+    /// so sudden loud plosives or high Mic Gain never cause harsh digital hard-clipping.
+    @inline(__always)
+    private static func softLimit(_ x: Float) -> Float {
+        let ax = abs(x)
+        if ax <= 0.85 { return x }
+        let sign: Float = x >= 0 ? 1.0 : -1.0
+        let knee: Float = 0.85 + 0.15 * tanhf((ax - 0.85) / 0.15)
+        return sign * min(0.9999, knee)
+    }
 
     private func reportLevelIfDue(rms: Double) {
         let now = LanCamProtocol.monotonicMicros()
@@ -236,7 +295,163 @@ final class AudioEncoder {
         }
     }
 
-    private func teardownConverterLocked() {
+    private func teardownResamplerLocked() {
+        if let r = resampler {
+            AudioConverterDispose(r)
+            resampler = nil
+        }
+        resamplerSrcRate = 0
+        resamplerChannels = 0
+    }
+
+    private func ensureResamplerLocked(srcRate: Double, channels: UInt32) {
+        if resampler != nil && abs(resamplerSrcRate - srcRate) < 0.5 && resamplerChannels == channels {
+            return
+        }
+        teardownResamplerLocked()
+
+        var inDesc = AudioStreamBasicDescription(
+            mSampleRate: srcRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4 * channels,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4 * channels,
+            mChannelsPerFrame: channels,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+
+        var outDesc = AudioStreamBasicDescription(
+            mSampleRate: Self.outputSampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4 * channels,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4 * channels,
+            mChannelsPerFrame: channels,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+
+        var conv: AudioConverterRef?
+        guard AudioConverterNew(&inDesc, &outDesc, &conv) == noErr, let c = conv else {
+            return
+        }
+
+        var quality = UInt32(kAudioConverterQuality_Max)
+        AudioConverterSetProperty(c,
+                                  kAudioConverterSampleRateConverterQuality,
+                                  UInt32(MemoryLayout<UInt32>.size),
+                                  &quality)
+
+        var complexity = UInt32(kAudioConverterSampleRateConverterComplexity_Mastering)
+        AudioConverterSetProperty(c,
+                                  kAudioConverterSampleRateConverterComplexity,
+                                  UInt32(MemoryLayout<UInt32>.size),
+                                  &complexity)
+
+        resampler = c
+        resamplerSrcRate = srcRate
+        resamplerChannels = channels
+    }
+
+    private final class InputContext {
+        let ptr: UnsafeMutableRawPointer
+        let totalFrames: UInt32
+        let channels: UInt32
+        let bytesPerSample: UInt32
+        var consumedFrames: UInt32 = 0
+
+        init(ptr: UnsafeMutableRawPointer, totalFrames: UInt32, channels: UInt32, bytesPerSample: UInt32) {
+            self.ptr = ptr
+            self.totalFrames = totalFrames
+            self.channels = channels
+            self.bytesPerSample = bytesPerSample
+        }
+    }
+
+    private func resampleTo48kLocked(_ input: [Float], srcRate: Double, channels: UInt32) -> [Float] {
+        ensureResamplerLocked(srcRate: srcRate, channels: channels)
+        guard let resampler else { return input }
+
+        let chCount = Int(channels)
+        let inFrames = UInt32(input.count / max(1, chCount))
+        guard inFrames > 0 else { return [] }
+
+        let maxOutFrames = Int(ceil(Double(inFrames) * (Self.outputSampleRate / srcRate))) + 32
+        let neededFloats = maxOutFrames * chCount
+        if resampleOutBuf.count < neededFloats {
+            resampleOutBuf = [Float](repeating: 0, count: neededFloats)
+        }
+
+        var outPacketCount = UInt32(maxOutFrames)
+        var mutableInput = input
+
+        let status: OSStatus = mutableInput.withUnsafeMutableBytes { rawIn in
+            guard let inBase = rawIn.baseAddress else { return -1 }
+            let ctx = InputContext(ptr: inBase,
+                                   totalFrames: inFrames,
+                                   channels: channels,
+                                   bytesPerSample: UInt32(MemoryLayout<Float>.size))
+
+            return withExtendedLifetime(ctx) {
+                let ctxPtr = Unmanaged.passUnretained(ctx).toOpaque()
+                return resampleOutBuf.withUnsafeMutableBytes { rawOut in
+                    var outList = AudioBufferList(
+                        mNumberBuffers: 1,
+                        mBuffers: AudioBuffer(
+                            mNumberChannels: channels,
+                            mDataByteSize: UInt32(neededFloats * MemoryLayout<Float>.size),
+                            mData: rawOut.baseAddress
+                        )
+                    )
+
+                    return AudioConverterFillComplexBuffer(
+                        resampler,
+                        { _, ioNumberDataPackets, ioData, _, inUserData -> OSStatus in
+                            guard let inUserData else {
+                                ioNumberDataPackets.pointee = 0
+                                return AudioEncoder.noMoreDataStatus
+                            }
+                            let c = Unmanaged<InputContext>.fromOpaque(inUserData).takeUnretainedValue()
+                            let avail = c.totalFrames > c.consumedFrames ? (c.totalFrames - c.consumedFrames) : 0
+                            if avail == 0 {
+                                ioNumberDataPackets.pointee = 0
+                                return AudioEncoder.noMoreDataStatus
+                            }
+                            let requested = ioNumberDataPackets.pointee
+                            let toGive = requested > 0 ? min(avail, requested) : avail
+                            let bytesPerFrame = c.bytesPerSample * c.channels
+                            let byteOffset = Int(c.consumedFrames * bytesPerFrame)
+                            let byteCount = toGive * bytesPerFrame
+                            c.consumedFrames += toGive
+
+                            ioNumberDataPackets.pointee = toGive
+                            ioData.pointee.mNumberBuffers = 1
+                            ioData.pointee.mBuffers.mNumberChannels = c.channels
+                            ioData.pointee.mBuffers.mDataByteSize = byteCount
+                            ioData.pointee.mBuffers.mData = c.ptr.advanced(by: byteOffset)
+                            return noErr
+                        },
+                        ctxPtr,
+                        &outPacketCount,
+                        &outList,
+                        nil
+                    )
+                }
+            }
+        }
+
+        guard (status == noErr || status == Self.noMoreDataStatus), outPacketCount > 0 else {
+            return []
+        }
+        return Array(resampleOutBuf.prefix(Int(outPacketCount) * chCount))
+    }
+
+    // MARK: - Private AAC-LC Encoder (always 48 kHz)
+
+    private func teardownAACLocked() {
         if let c = converter {
             AudioConverterDispose(c)
             converter = nil
@@ -246,14 +461,15 @@ final class AudioEncoder {
         configuredBitrate = 0
     }
 
-    private func ensureAACConverterLocked(sampleRate: Double, channels: UInt32, bitrate: UInt32) {
+    private func ensureAACConverterLocked(channels: UInt32, bitrate: UInt32) {
+        let sampleRate = Self.outputSampleRate
         if converter != nil &&
             configuredRate == sampleRate &&
             configuredChannels == channels &&
             configuredBitrate == bitrate {
             return
         }
-        teardownConverterLocked()
+        teardownAACLocked()
 
         var inDesc = AudioStreamBasicDescription(
             mSampleRate: sampleRate,
@@ -284,8 +500,13 @@ final class AudioEncoder {
             return
         }
 
+        var quality = UInt32(kAudioConverterQuality_Max)
+        AudioConverterSetProperty(c,
+                                  kAudioConverterCodecQuality,
+                                  UInt32(MemoryLayout<UInt32>.size),
+                                  &quality)
+
         // Clamp requested bitrate to the highest supported AAC-LC bitrate for this channel count
-        // (e.g. mono 48 kHz supports up to 256 kbps; requesting 320 kbps directly would error and stay at 64 kbps).
         var br = selectSupportedBitrate(converter: c, requested: bitrate)
         AudioConverterSetProperty(c,
                                   kAudioConverterEncodeBitRate,
@@ -328,19 +549,7 @@ final class AudioEncoder {
         return requested
     }
 
-    private final class InputContext {
-        let ptr: UnsafeMutableRawPointer
-        let totalFrames: UInt32
-        let channels: UInt32
-        var consumedFrames: UInt32 = 0
-        init(ptr: UnsafeMutableRawPointer, totalFrames: UInt32, channels: UInt32) {
-            self.ptr = ptr
-            self.totalFrames = totalFrames
-            self.channels = channels
-        }
-    }
-
-    private func encodeOneAACFrameLocked(sampleRate: Double, channels: UInt32) -> (Data?, Int) {
+    private func encodeOneAACFrameLocked(channels: UInt32) -> (Data?, Int) {
         guard let converter else { return (nil, 0) }
 
         let totalFrames = UInt32(encodeScratch.count) / max(1, channels)
@@ -354,7 +563,10 @@ final class AudioEncoder {
 
         let status: OSStatus = encodeScratch.withUnsafeMutableBytes { rawIn in
             guard let inBase = rawIn.baseAddress else { return -1 }
-            let ctx = InputContext(ptr: inBase, totalFrames: totalFrames, channels: channels)
+            let ctx = InputContext(ptr: inBase,
+                                   totalFrames: totalFrames,
+                                   channels: channels,
+                                   bytesPerSample: UInt32(MemoryLayout<Int16>.size))
 
             return withExtendedLifetime(ctx) {
                 let ctxPtr = Unmanaged.passUnretained(ctx).toOpaque()
@@ -383,7 +595,7 @@ final class AudioEncoder {
                             }
                             let requested = ioNumberDataPackets.pointee
                             let toGive = requested > 0 ? min(avail, requested) : avail
-                            let bytesPerFrame = UInt32(MemoryLayout<Int16>.size) * c.channels
+                            let bytesPerFrame = c.bytesPerSample * c.channels
                             let byteOffset = Int(c.consumedFrames * bytesPerFrame)
                             let byteCount = toGive * bytesPerFrame
                             c.consumedFrames += toGive
@@ -416,8 +628,10 @@ final class AudioEncoder {
             return (nil, consumedSamples)
         }
 
-        // Prepend 7-byte ADTS header so libavcodec decodes each packet independently
-        let adtsHeader = Self.makeADTSHeader(payloadLength: encodedLen, sampleRate: Int(sampleRate), channels: Int(channels))
+        // Prepend 7-byte ADTS header (always 48 kHz)
+        let adtsHeader = Self.makeADTSHeader(payloadLength: encodedLen,
+                                             sampleRate: Int(Self.outputSampleRate),
+                                             channels: Int(channels))
         var result = Data(capacity: 7 + encodedLen)
         result.append(contentsOf: adtsHeader)
         result.append(contentsOf: aacOutBuf.prefix(encodedLen))
