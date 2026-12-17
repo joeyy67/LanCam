@@ -76,7 +76,13 @@ final class CameraEngine: NSObject, ObservableObject {
         healthTimer?.invalidate()
         healthTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.telemetry.refreshDeviceHealth()
+                guard let self else { return }
+                self.telemetry.refreshDeviceHealth()
+                // Re-assert idle timer disable while foreground active so system popups /
+                // Control Center swipes / OLED Dim mode can never let iOS auto-lock the screen.
+                if UIApplication.shared.applicationState == .active {
+                    UIApplication.shared.isIdleTimerDisabled = true
+                }
             }
         }
 
@@ -151,6 +157,9 @@ final class CameraEngine: NSObject, ObservableObject {
     @MainActor
     func setPreviewEnabled(_ enabled: Bool) {
         previewRenderer.setPreviewEnabled(enabled)
+        if UIApplication.shared.applicationState == .active {
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
     }
 
     @MainActor
