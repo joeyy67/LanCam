@@ -156,9 +156,21 @@ final class VideoEncoder {
     }
 
     private func applyBitrateLocked(_ s: VTCompressionSession) {
+        // Prefer hardware Constant Bitrate (CBR, iOS 16+) for steady Mbps and minimal Wi-Fi keyframe bursts.
+        if #available(iOS 16.0, *) {
+            let cbrStatus = VTSessionSetProperty(
+                s,
+                key: kVTCompressionPropertyKey_ConstantBitRate,
+                value: bitrateBps as CFNumber
+            )
+            if cbrStatus == noErr {
+                return
+            }
+        }
+        // Fallback: tight AverageBitRate + short 0.5s DataRateLimits cap
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrateBps as CFNumber)
-        let bytesPerSec = Int(Double(bitrateBps) * 1.25 / 8.0)
-        let limits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1.0)]
+        let bytesPerHalfSec = Int(Double(bitrateBps) * 1.08 * 0.5 / 8.0)
+        let limits: [NSNumber] = [NSNumber(value: bytesPerHalfSec), NSNumber(value: 0.5)]
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
     }
 

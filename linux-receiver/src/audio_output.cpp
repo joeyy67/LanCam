@@ -33,14 +33,16 @@ bool AudioOutput::init() {
     ss.rate = OUT_SAMPLE_RATE;
     ss.channels = OUT_CHANNELS;
 
-    // Low-latency 20 ms target buffer on PipeWire
+    // Smooth low-latency 60 ms target buffer on PipeWire.
+    // Note: each AAC-LC 48 kHz packet is 1024 frames (21.33 ms = 4096 bytes), so tlength
+    // must comfortably exceed 21.33 ms + Wi-Fi jitter to prevent underrun clicks/choppiness.
     const uint32_t bytes_per_20ms = static_cast<uint32_t>(OUT_SAMPLE_RATE * OUT_CHANNELS * sizeof(int16_t) / 50);
     pa_buffer_attr attr{};
-    attr.maxlength = bytes_per_20ms * 4;
-    attr.tlength = bytes_per_20ms;
-    attr.prebuf = bytes_per_20ms;
-    attr.minreq = bytes_per_20ms / 2;
-    attr.fragsize = static_cast<uint32_t>(-1);
+    attr.maxlength = bytes_per_20ms * 8;  // 160 ms cap
+    attr.tlength   = bytes_per_20ms * 3;  // 60 ms target (~2.8 AAC frames)
+    attr.prebuf    = bytes_per_20ms * 2;  // 40 ms prebuffer
+    attr.minreq    = bytes_per_20ms;      // 20 ms request quantum
+    attr.fragsize  = static_cast<uint32_t>(-1);
 
     int error = 0;
     pa_ = pa_simple_new(
@@ -60,7 +62,7 @@ bool AudioOutput::init() {
     }
 
     std::cout << "[audio] Connected to PipeWire/PulseAudio sink '" << sink_name_
-              << "' (48000 Hz stereo S16LE, 20ms target latency)\n";
+              << "' (48000 Hz stereo S16LE, 60ms jitter buffer)\n";
     return true;
 }
 

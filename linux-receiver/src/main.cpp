@@ -51,6 +51,7 @@ struct Stats {
     int src_width = 0;
     int src_height = 0;
     std::string video_codec = "h264";
+    std::string hw_decoder = "cpu";
     std::vector<std::string> v4l2_devices;
     std::string mic_name = "LanCam_Microphone";
 };
@@ -126,6 +127,7 @@ std::string build_status_json(Stats& stats, uint64_t t_send_us = 0, bool include
        << "\"src_width\":" << stats.src_width << ","
        << "\"src_height\":" << stats.src_height << ","
        << "\"video_codec\":\"" << stats.video_codec << "\","
+       << "\"hw_decoder\":\"" << stats.hw_decoder << "\","
        << "\"mic_name\":\"" << stats.mic_name << "\","
        << "\"v4l2_devices\":[";
     for (size_t i = 0; i < stats.v4l2_devices.size(); ++i) {
@@ -278,26 +280,147 @@ private:
     std::thread thread_;
 };
 
+struct VideoJob {
+    std::vector<uint8_t> data;
+    bool is_hevc = false;
+    bool is_keyframe = false;
+    bool reset_decoder = false;
+    bool write_standby = false;
+};
+
+class VideoWorker {
+public:
+    VideoWorker(lancam::VideoDecoder& decoder,
+                lancam::V4L2Output& v4l2,
+                Stats& stats,
+                int width,
+                int height)
+        : decoder_(decoder),
+          v4l2_(v4l2),
+          stats_(stats),
+          yuyv_frame_(static_cast<size_t>(width) * height * 2) {
+        thread_ = std::thread([this] { run(); });
+    }
+
+    ~VideoWorker() {
+        stop();
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+
+    void reset_session(bool write_standby = false) {
+        std::lock_guard<std::mutex> lk(mu_);
+        queue_.clear();
+        queue_.push_back(VideoJob{{}, false, false, true, write_standby});
+        cv_.notify_one();
+    }
+
+    void push(std::vector<uint8_t>&& payload, bool is_hevc, bool is_keyframe) {
+        std::lock_guard<std::mutex> lk(mu_);
+        // If a fresh IDR keyframe arrives while frames are queued, drop stale queued frames cleanly
+        // (never drop mid-GOP P-frames blindly, which would corrupt subsequent inter-frames).
+        if (is_keyframe && !queue_.empty()) {
+            size_t dropped = 0;
+            while (!queue_.empty() && !queue_.back().reset_decoder) {
+                queue_.pop_back();
+                dropped++;
+            }
+            if (dropped > 0) {
+                std::lock_guard<std::mutex> slk(stats_.mu);
+                stats_.dropped_frames += dropped;
+            }
+        }
+        // Hard cap queue at 6 frames (~100 ms @ 60 fps) so latency can never grow unbounded
+        if (queue_.size() >= 6) {
+            if (!queue_.front().reset_decoder) {
+                queue_.pop_front();
+                std::lock_guard<std::mutex> slk(stats_.mu);
+                stats_.dropped_frames++;
+            }
+        }
+        queue_.push_back(VideoJob{std::move(payload), is_hevc, is_keyframe, false});
+        cv_.notify_one();
+    }
+
+private:
+    void run() {
+        double ema_decode_ms = 0.0;
+        while (true) {
+            VideoJob job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) break;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+
+            if (job.reset_decoder) {
+                decoder_.reset();
+                ema_decode_ms = 0.0;
+                if (job.write_standby) {
+                    v4l2_.write_standby_frame();
+                }
+                continue;
+            }
+
+            double dec_ms = 0.0;
+            if (decoder_.decode_and_convert(job.data.data(), job.data.size(), job.is_hevc, yuyv_frame_, dec_ms)) {
+                v4l2_.write_frame(yuyv_frame_.data(), yuyv_frame_.size());
+                ema_decode_ms = (ema_decode_ms <= 0.001) ? dec_ms : (ema_decode_ms * 0.85 + dec_ms * 0.15);
+
+                std::lock_guard<std::mutex> lk(stats_.mu);
+                stats_.total_video_frames++;
+                stats_.decode_ms = ema_decode_ms;
+                stats_.src_width = decoder_.src_width();
+                stats_.src_height = decoder_.src_height();
+                stats_.video_codec = job.is_hevc ? "hevc" : "h264";
+                stats_.hw_decoder = decoder_.hw_backend();
+            }
+        }
+    }
+
+    lancam::VideoDecoder& decoder_;
+    lancam::V4L2Output& v4l2_;
+    Stats& stats_;
+    std::vector<uint8_t> yuyv_frame_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<VideoJob> queue_;
+    bool stop_ = false;
+    std::thread thread_;
+};
+
 void print_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " [options]\n"
-              << "  --port <port>          TCP listen port (default: 5942)\n"
-              << "  --http-port <port>     Local HTTP /status port (default: 5943)\n"
-              << "  --device <path>        V4L2 loopback device (repeatable, default: /dev/video10 /dev/video11)\n"
-              << "  --width <px>           Output canvas width (default: 1920)\n"
-              << "  --height <px>          Output canvas height (default: 1080)\n"
-              << "  --fit <contain|cover>  Aspect ratio fitting mode (default: contain)\n"
-              << "  --audio-sink <name>    PulseAudio/PipeWire sink name (default: lancam_mic)\n"
-              << "  --no-mdns              Disable Avahi _lancam._tcp service announcement\n";
+              << "  --port <port>              TCP listen port (default: 5942)\n"
+              << "  --http-port <port>         Local HTTP /status port (default: 5943)\n"
+              << "  --device <path>            V4L2 loopback device (repeatable, default: /dev/video10 /dev/video11)\n"
+              << "  --width <px>               Output canvas width (default: 1920)\n"
+              << "  --height <px>              Output canvas height (default: 1080)\n"
+              << "  --fit <contain|cover>      Aspect ratio fitting mode (default: contain)\n"
+              << "  --hwaccel <auto|cuda|none> Hardware decoder mode (default: auto)\n"
+              << "  --audio-sink <name>        PulseAudio/PipeWire sink name (default: lancam_mic)\n"
+              << "  --no-mdns                  Disable Avahi _lancam._tcp service announcement\n";
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
+    std::cout << std::unitbuf;
     int port = 5942;
     int http_port = 5943;
     int width = 1920;
     int height = 1080;
     lancam::FitMode fit_mode = lancam::FitMode::Contain;
+    lancam::HwAccelMode hw_mode = lancam::HwAccelMode::Auto;
     std::vector<std::string> devices;
     std::string audio_sink = "lancam_mic";
     bool enable_mdns = true;
@@ -317,6 +440,11 @@ int main(int argc, char** argv) {
         } else if (arg == "--fit" && i + 1 < argc) {
             std::string f = argv[++i];
             fit_mode = (f == "cover") ? lancam::FitMode::Cover : lancam::FitMode::Contain;
+        } else if (arg == "--hwaccel" && i + 1 < argc) {
+            std::string hw = argv[++i];
+            if (hw == "cuda") hw_mode = lancam::HwAccelMode::Cuda;
+            else if (hw == "none") hw_mode = lancam::HwAccelMode::None;
+            else hw_mode = lancam::HwAccelMode::Auto;
         } else if (arg == "--audio-sink" && i + 1 < argc) {
             audio_sink = argv[++i];
         } else if (arg == "--no-mdns") {
@@ -389,8 +517,8 @@ int main(int argc, char** argv) {
     std::cout << "[lancam] Listening on 0.0.0.0:" << port
               << " (status HTTP: http://127.0.0.1:" << http_port << "/status)\n";
 
-    lancam::VideoDecoder decoder(width, height, fit_mode);
-    std::vector<uint8_t> yuyv_frame(static_cast<size_t>(width) * height * 2);
+    lancam::VideoDecoder decoder(width, height, fit_mode, hw_mode);
+    VideoWorker video_worker(decoder, v4l2, stats, width, height);
     std::vector<uint8_t> payload;
     payload.reserve(512 * 1024);
 
@@ -407,7 +535,7 @@ int main(int argc, char** argv) {
         std::cout << "[lancam] Client connected from " << ip_buf << "\n";
 
         configure_low_latency_socket(client_fd);
-        decoder.reset();
+        video_worker.reset_session();
 
         {
             std::lock_guard<std::mutex> lk(stats.mu);
@@ -424,7 +552,6 @@ int main(int argc, char** argv) {
         uint64_t win_video_frames = 0;
         uint64_t win_video_bytes = 0;
         uint64_t win_audio_bytes = 0;
-        double ema_decode_ms = 0.0;
 
         uint8_t hdr_buf[lancam::HEADER_SIZE];
         while (g_running.load()) {
@@ -457,21 +584,12 @@ int main(int argc, char** argv) {
 
                 case lancam::PacketType::VideoFrame: {
                     bool is_hevc = (hdr.flags & lancam::VIDEO_FLAG_HEVC) != 0;
-                    double dec_ms = 0.0;
+                    bool is_keyframe = (hdr.flags & lancam::VIDEO_FLAG_KEYFRAME) != 0;
                     win_video_bytes += hdr.payload_len + lancam::HEADER_SIZE;
+                    win_video_frames++;
 
-                    if (decoder.decode_and_convert(payload.data(), payload.size(), is_hevc, yuyv_frame, dec_ms)) {
-                        v4l2.write_frame(yuyv_frame.data(), yuyv_frame.size());
-                        win_video_frames++;
-                        ema_decode_ms = (ema_decode_ms <= 0.001) ? dec_ms : (ema_decode_ms * 0.85 + dec_ms * 0.15);
-
-                        std::lock_guard<std::mutex> lk(stats.mu);
-                        stats.total_video_frames++;
-                        stats.decode_ms = ema_decode_ms;
-                        stats.src_width = decoder.src_width();
-                        stats.src_height = decoder.src_height();
-                        stats.video_codec = is_hevc ? "hevc" : "h264";
-                    }
+                    std::vector<uint8_t> video_copy(payload.begin(), payload.end());
+                    video_worker.push(std::move(video_copy), is_hevc, is_keyframe);
                     break;
                 }
 
@@ -529,7 +647,7 @@ int main(int argc, char** argv) {
 
         ::close(client_fd);
         std::cout << "[lancam] Client disconnected (" << ip_buf << ")\n";
-        v4l2.write_standby_frame();
+        video_worker.reset_session(true);
 
         {
             std::lock_guard<std::mutex> lk(stats.mu);
@@ -545,6 +663,7 @@ int main(int argc, char** argv) {
     ::close(listen_fd);
     stop_avahi_publisher();
     if (http_thread.joinable()) http_thread.join();
+    video_worker.stop();
     v4l2.close_all();
     audio_out.close();
     std::cout << "[lancam] Shutdown complete.\n";

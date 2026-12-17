@@ -200,13 +200,17 @@ final class AudioEncoder {
             return
         }
 
-        // AAC-LC requires exact 1024-frame input blocks
+        // AAC-LC requires 1024-frame blocks plus lookahead (~1024 frames) for MDCT overlap.
+        // Keeping >= 2048 frames buffered avoids spurious EOF/underrun artifacts in AudioConverter.
         ensureAACConverterLocked(sampleRate: sampleRate, channels: channels, bitrate: currentQuality.bitrateBps)
-        let frameSamples = 1024 * Int(channels)
-        while pcmRing.count >= frameSamples {
-            encodeScratch = Array(pcmRing.prefix(frameSamples))
-            pcmRing.removeFirst(frameSamples)
-            if let adts = encodeOneAACFrameLocked(sampleRate: sampleRate, channels: channels) {
+        let minBufferedSamples = 2048 * Int(channels)
+        while pcmRing.count >= minBufferedSamples {
+            let chunkCount = min(pcmRing.count, 4096 * Int(channels))
+            encodeScratch = Array(pcmRing.prefix(chunkCount))
+            let (adts, consumedSamples) = encodeOneAACFrameLocked(sampleRate: sampleRate, channels: channels)
+            guard consumedSamples > 0 else { break }
+            pcmRing.removeFirst(min(consumedSamples, pcmRing.count))
+            if let adts {
                 let cb = onEncodedAudio
                 lock.unlock()
                 cb?(adts, false, channels >= 2)
@@ -322,32 +326,35 @@ final class AudioEncoder {
 
     private final class InputContext {
         let ptr: UnsafeMutableRawPointer
-        let byteLen: Int
+        let totalFrames: UInt32
         let channels: UInt32
-        var consumed = false
-        init(ptr: UnsafeMutableRawPointer, byteLen: Int, channels: UInt32) {
+        var consumedFrames: UInt32 = 0
+        init(ptr: UnsafeMutableRawPointer, totalFrames: UInt32, channels: UInt32) {
             self.ptr = ptr
-            self.byteLen = byteLen
+            self.totalFrames = totalFrames
             self.channels = channels
         }
     }
 
-    private func encodeOneAACFrameLocked(sampleRate: Double, channels: UInt32) -> Data? {
-        guard let converter else { return nil }
+    private func encodeOneAACFrameLocked(sampleRate: Double, channels: UInt32) -> (Data?, Int) {
+        guard let converter else { return (nil, 0) }
 
-        let inByteLen = encodeScratch.count * MemoryLayout<Int16>.size
+        let totalFrames = UInt32(encodeScratch.count) / max(1, channels)
+        guard totalFrames > 0 else { return (nil, 0) }
+
         var outPacketCount: UInt32 = 1
         var outPacketDesc = AudioStreamPacketDescription()
         let outByteCount = aacOutBuf.count
         var encodedLen = 0
+        var consumedFrames: UInt32 = 0
 
         let status: OSStatus = encodeScratch.withUnsafeMutableBytes { rawIn in
             guard let inBase = rawIn.baseAddress else { return -1 }
-            let ctx = InputContext(ptr: inBase, byteLen: inByteLen, channels: channels)
+            let ctx = InputContext(ptr: inBase, totalFrames: totalFrames, channels: channels)
 
             return withExtendedLifetime(ctx) {
                 let ctxPtr = Unmanaged.passUnretained(ctx).toOpaque()
-                return aacOutBuf.withUnsafeMutableBytes { rawOut in
+                let st = aacOutBuf.withUnsafeMutableBytes { rawOut in
                     var outList = AudioBufferList(
                         mNumberBuffers: 1,
                         mBuffers: AudioBuffer(
@@ -357,7 +364,7 @@ final class AudioEncoder {
                         )
                     )
 
-                    let st = AudioConverterFillComplexBuffer(
+                    let fillStatus = AudioConverterFillComplexBuffer(
                         converter,
                         { _, ioNumberDataPackets, ioData, _, inUserData -> OSStatus in
                             guard let inUserData else {
@@ -365,17 +372,23 @@ final class AudioEncoder {
                                 return AudioEncoder.noMoreDataStatus
                             }
                             let c = Unmanaged<InputContext>.fromOpaque(inUserData).takeUnretainedValue()
-                            if c.consumed {
+                            let avail = c.totalFrames > c.consumedFrames ? (c.totalFrames - c.consumedFrames) : 0
+                            if avail == 0 {
                                 ioNumberDataPackets.pointee = 0
                                 return AudioEncoder.noMoreDataStatus
                             }
-                            c.consumed = true
-                            let frames = UInt32(c.byteLen) / (UInt32(MemoryLayout<Int16>.size) * c.channels)
-                            ioNumberDataPackets.pointee = frames
+                            let requested = ioNumberDataPackets.pointee
+                            let toGive = requested > 0 ? min(avail, requested) : avail
+                            let bytesPerFrame = UInt32(MemoryLayout<Int16>.size) * c.channels
+                            let byteOffset = Int(c.consumedFrames * bytesPerFrame)
+                            let byteCount = toGive * bytesPerFrame
+                            c.consumedFrames += toGive
+
+                            ioNumberDataPackets.pointee = toGive
                             ioData.pointee.mNumberBuffers = 1
                             ioData.pointee.mBuffers.mNumberChannels = c.channels
-                            ioData.pointee.mBuffers.mDataByteSize = UInt32(c.byteLen)
-                            ioData.pointee.mBuffers.mData = c.ptr
+                            ioData.pointee.mBuffers.mDataByteSize = byteCount
+                            ioData.pointee.mBuffers.mData = c.ptr.advanced(by: byteOffset)
                             return noErr
                         },
                         ctxPtr,
@@ -384,16 +397,19 @@ final class AudioEncoder {
                         &outPacketDesc
                     )
                     encodedLen = Int(outList.mBuffers.mDataByteSize)
-                    return st
+                    return fillStatus
                 }
+                consumedFrames = ctx.consumedFrames
+                return st
             }
         }
 
+        let consumedSamples = Int(consumedFrames) * Int(channels)
         guard (status == noErr || status == Self.noMoreDataStatus),
               outPacketCount > 0,
               encodedLen > 0,
               encodedLen <= aacOutBuf.count else {
-            return nil
+            return (nil, consumedSamples)
         }
 
         // Prepend 7-byte ADTS header so libavcodec decodes each packet independently
@@ -401,7 +417,7 @@ final class AudioEncoder {
         var result = Data(capacity: 7 + encodedLen)
         result.append(contentsOf: adtsHeader)
         result.append(contentsOf: aacOutBuf.prefix(encodedLen))
-        return result
+        return (result, consumedSamples)
     }
 
     private static func makeADTSHeader(payloadLength: Int, sampleRate: Int, channels: Int) -> [UInt8] {

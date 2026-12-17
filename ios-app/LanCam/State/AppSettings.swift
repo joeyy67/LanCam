@@ -148,13 +148,13 @@ final class AppSettings: ObservableObject {
     @AppStorage("settingsSchemaVersion") var settingsSchemaVersion: Int = 0
 
     init() {
-        // v1.0.2 introduces automatic portrait/landscape orientation & natural front-cam mirroring.
-        // Reset legacy manual rotation/flip workarounds once on upgrade.
-        if settingsSchemaVersion < 2 {
+        // v1.0.4 streams true unmirrored webcam video (Discord mirrors self-preview automatically)
+        // and mirrors only the on-phone Front camera preview. Reset legacy Flip H workaround once.
+        if settingsSchemaVersion < 3 {
             flipVertical = false
             flipHorizontal = false
             rotationQuarterTurns = 0
-            settingsSchemaVersion = 2
+            settingsSchemaVersion = 3
         }
     }
 

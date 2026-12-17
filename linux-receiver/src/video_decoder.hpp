@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
 #include <libswscale/swscale.h>
 }
 
@@ -15,9 +17,18 @@ enum class FitMode {
     Cover,   // Center-crop to fill entire output canvas
 };
 
+enum class HwAccelMode {
+    Auto, // Try NVIDIA CUDA (NVDEC), fall back to CPU automatically
+    Cuda, // Prefer NVIDIA CUDA (NVDEC), fall back to CPU if unavailable
+    None, // Force CPU software decoding
+};
+
 class VideoDecoder {
 public:
-    VideoDecoder(int out_width, int out_height, FitMode fit_mode = FitMode::Contain);
+    VideoDecoder(int out_width,
+                 int out_height,
+                 FitMode fit_mode = FitMode::Contain,
+                 HwAccelMode hw_mode = HwAccelMode::Auto);
     ~VideoDecoder();
 
     VideoDecoder(const VideoDecoder&) = delete;
@@ -36,6 +47,7 @@ public:
     int src_width() const { return last_src_w_; }
     int src_height() const { return last_src_h_; }
     bool is_hevc() const { return current_hevc_; }
+    std::string hw_backend() const { return hw_backend_; }
 
 private:
     bool ensure_decoder(bool is_hevc);
@@ -44,14 +56,19 @@ private:
     int out_w_;
     int out_h_;
     FitMode fit_mode_;
+    HwAccelMode hw_mode_;
 
     AVCodecContext* codec_ctx_ = nullptr;
+    AVBufferRef* hw_device_ctx_ = nullptr;
     AVFrame* frame_ = nullptr;
+    AVFrame* sw_frame_ = nullptr;
     AVPacket* pkt_ = nullptr;
     SwsContext* sws_ctx_ = nullptr;
 
     bool current_hevc_ = false;
     bool initialized_ = false;
+    bool using_hw_cuda_ = false;
+    std::string hw_backend_ = "cpu";
 
     int last_src_w_ = 0;
     int last_src_h_ = 0;

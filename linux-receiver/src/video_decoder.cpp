@@ -12,16 +12,76 @@ extern "C" {
 
 namespace lancam {
 
-VideoDecoder::VideoDecoder(int out_width, int out_height, FitMode fit_mode)
-    : out_w_(out_width), out_h_(out_height), fit_mode_(fit_mode) {
+namespace {
+
+AVPixelFormat get_cuda_format(AVCodecContext* /*ctx*/, const AVPixelFormat* pix_fmts) {
+    for (const AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
+        if (*p == AV_PIX_FMT_CUDA) {
+            return *p;
+        }
+    }
+    // Fallback to first available software format
+    return pix_fmts[0];
+}
+
+// Fast 1:1 YUV420P / YUVJ420P -> YUYV422 conversion (avoids slow libswscale full-range path)
+void fast_yuv420p_to_yuyv(const uint8_t* y_plane, int y_stride,
+                          const uint8_t* u_plane, int u_stride,
+                          const uint8_t* v_plane, int v_stride,
+                          uint8_t* dst, int width, int height) {
+    const int dst_stride = width * 2;
+    const int half_w = width / 2;
+    for (int row = 0; row < height; ++row) {
+        const uint8_t* y_row = y_plane + static_cast<size_t>(row) * y_stride;
+        const uint8_t* u_row = u_plane + static_cast<size_t>(row >> 1) * u_stride;
+        const uint8_t* v_row = v_plane + static_cast<size_t>(row >> 1) * v_stride;
+        uint8_t* out = dst + static_cast<size_t>(row) * dst_stride;
+
+        for (int x = 0; x < half_w; ++x) {
+            out[0] = y_row[2 * x];
+            out[1] = u_row[x];
+            out[2] = y_row[2 * x + 1];
+            out[3] = v_row[x];
+            out += 4;
+        }
+    }
+}
+
+// Fast 1:1 NV12 -> YUYV422 conversion (native CUDA NVDEC & VideoToolbox output layout)
+void fast_nv12_to_yuyv(const uint8_t* y_plane, int y_stride,
+                       const uint8_t* uv_plane, int uv_stride,
+                       uint8_t* dst, int width, int height) {
+    const int dst_stride = width * 2;
+    const int half_w = width / 2;
+    for (int row = 0; row < height; ++row) {
+        const uint8_t* y_row = y_plane + static_cast<size_t>(row) * y_stride;
+        const uint8_t* uv_row = uv_plane + static_cast<size_t>(row >> 1) * uv_stride;
+        uint8_t* out = dst + static_cast<size_t>(row) * dst_stride;
+
+        for (int x = 0; x < half_w; ++x) {
+            out[0] = y_row[2 * x];
+            out[1] = uv_row[2 * x];
+            out[2] = y_row[2 * x + 1];
+            out[3] = uv_row[2 * x + 1];
+            out += 4;
+        }
+    }
+}
+
+} // namespace
+
+VideoDecoder::VideoDecoder(int out_width, int out_height, FitMode fit_mode, HwAccelMode hw_mode)
+    : out_w_(out_width), out_h_(out_height), fit_mode_(fit_mode), hw_mode_(hw_mode) {
     av_log_set_level(AV_LOG_ERROR);
     frame_ = av_frame_alloc();
+    sw_frame_ = av_frame_alloc();
     pkt_ = av_packet_alloc();
 }
 
 VideoDecoder::~VideoDecoder() {
     reset();
     if (frame_) av_frame_free(&frame_);
+    if (sw_frame_) av_frame_free(&sw_frame_);
     if (pkt_) av_packet_free(&pkt_);
 }
 
@@ -34,7 +94,13 @@ void VideoDecoder::reset() {
         avcodec_free_context(&codec_ctx_);
         codec_ctx_ = nullptr;
     }
+    if (hw_device_ctx_) {
+        av_buffer_unref(&hw_device_ctx_);
+        hw_device_ctx_ = nullptr;
+    }
     initialized_ = false;
+    using_hw_cuda_ = false;
+    hw_backend_ = "cpu";
     last_src_w_ = 0;
     last_src_h_ = 0;
     last_src_fmt_ = AV_PIX_FMT_NONE;
@@ -58,22 +124,44 @@ bool VideoDecoder::ensure_decoder(bool is_hevc) {
         return false;
     }
 
-    // Zero-frame-buffering low-latency settings:
-    // Slice threading parallelizes within a single frame without adding multi-frame delay.
+    // Zero-frame-buffering low-latency settings
     codec_ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     codec_ctx_->flags2 |= AV_CODEC_FLAG2_FAST;
+
+    // Attempt NVIDIA CUDA (NVDEC) hardware decode if enabled
+    bool try_cuda = (hw_mode_ == HwAccelMode::Auto || hw_mode_ == HwAccelMode::Cuda);
+    if (try_cuda) {
+        int hw_ret = av_hwdevice_ctx_create(&hw_device_ctx_, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, 0);
+        if (hw_ret >= 0 && hw_device_ctx_) {
+            codec_ctx_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
+            codec_ctx_->get_format = get_cuda_format;
+            using_hw_cuda_ = true;
+            hw_backend_ = "cuda";
+        } else {
+            if (hw_device_ctx_) {
+                av_buffer_unref(&hw_device_ctx_);
+                hw_device_ctx_ = nullptr;
+            }
+            using_hw_cuda_ = false;
+            hw_backend_ = "cpu";
+        }
+    }
+
+    // Slice threading parallelizes within a single frame without adding multi-frame delay
+    // (also kept active as fallback if CUDA format negotiation falls back to CPU).
     codec_ctx_->thread_type = FF_THREAD_SLICE;
     codec_ctx_->thread_count = 4;
 
     if (avcodec_open2(codec_ctx_, codec, nullptr) < 0) {
         std::cerr << "[video] Failed to open decoder\n";
-        avcodec_free_context(&codec_ctx_);
+        reset();
         return false;
     }
 
     current_hevc_ = is_hevc;
     initialized_ = true;
-    std::cout << "[video] Initialized low-latency " << (is_hevc ? "HEVC" : "H.264") << " decoder\n";
+    std::cout << "[video] Initialized low-latency " << (is_hevc ? "HEVC" : "H.264")
+              << " decoder (backend: " << hw_backend_ << ")\n";
     return true;
 }
 
@@ -128,7 +216,6 @@ bool VideoDecoder::ensure_scaler(int src_w, int src_h, AVPixelFormat src_fmt) {
 }
 
 static void fill_yuyv_black(uint8_t* dst, int width, int height) {
-    // Black in YUYV is Y=16 (or 0), U=128, V=128 -> 0x80008000 little-endian pattern per 2 pixels
     const uint32_t black_pair = 0x80108010u; // Y0=16, U=128, Y1=16, V=128
     size_t pairs = static_cast<size_t>(width) * height / 2;
     auto* p = reinterpret_cast<uint32_t*>(dst);
@@ -166,27 +253,62 @@ bool VideoDecoder::decode_and_convert(const uint8_t* data,
         return false;
     }
 
-    auto src_fmt = static_cast<AVPixelFormat>(frame_->format);
-    if (!ensure_scaler(frame_->width, frame_->height, src_fmt)) {
-        return false;
+    AVFrame* src = frame_;
+    if (frame_->format == AV_PIX_FMT_CUDA) {
+        av_frame_unref(sw_frame_);
+        if (av_hwframe_transfer_data(sw_frame_, frame_, 0) < 0) {
+            return false;
+        }
+        src = sw_frame_;
+        hw_backend_ = "cuda";
+    } else {
+        hw_backend_ = "cpu";
     }
 
+    auto src_fmt = static_cast<AVPixelFormat>(src->format);
     const size_t canvas_bytes = static_cast<size_t>(out_w_) * out_h_ * 2;
     if (out_yuyv.size() != canvas_bytes) {
         out_yuyv.resize(canvas_bytes);
     }
 
+    // Ultra-fast direct 1:1 path (zero libswscale overhead for matching 1080p/etc. streams)
+    if (src->width == out_w_ && src->height == out_h_ && (out_w_ & 1) == 0 && (out_h_ & 1) == 0 &&
+        (src_fmt == AV_PIX_FMT_YUV420P || src_fmt == AV_PIX_FMT_YUVJ420P || src_fmt == AV_PIX_FMT_NV12)) {
+        if (last_src_w_ != src->width || last_src_h_ != src->height || last_src_fmt_ != src_fmt) {
+            last_src_w_ = src->width;
+            last_src_h_ = src->height;
+            last_src_fmt_ = src_fmt;
+            std::cout << "[video] Fast 1:1 SIMD path active (" << src->width << "x" << src->height
+                      << ", fmt=" << av_get_pix_fmt_name(src_fmt) << " -> YUYV422)\n";
+        }
+        if (src_fmt == AV_PIX_FMT_NV12) {
+            fast_nv12_to_yuyv(src->data[0], src->linesize[0],
+                              src->data[1], src->linesize[1],
+                              out_yuyv.data(), out_w_, out_h_);
+        } else {
+            fast_yuv420p_to_yuyv(src->data[0], src->linesize[0],
+                                 src->data[1], src->linesize[1],
+                                 src->data[2], src->linesize[2],
+                                 out_yuyv.data(), out_w_, out_h_);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return true;
+    }
+
+    if (!ensure_scaler(src->width, src->height, src_fmt)) {
+        return false;
+    }
+
     if (dst_w_ == out_w_ && dst_h_ == out_h_ && dst_x_ == 0 && dst_y_ == 0) {
-        // Fast zero-copy path: scale directly into output YUYV buffer
         uint8_t* dst_slices[4] = {out_yuyv.data(), nullptr, nullptr, nullptr};
         int dst_strides[4] = {out_w_ * 2, 0, 0, 0};
-        sws_scale(sws_ctx_, frame_->data, frame_->linesize, 0, frame_->height, dst_slices, dst_strides);
+        sws_scale(sws_ctx_, src->data, src->linesize, 0, src->height, dst_slices, dst_strides);
     } else if (fit_mode_ == FitMode::Contain) {
-        // Letterbox / pillarbox onto black canvas
         fill_yuyv_black(out_yuyv.data(), out_w_, out_h_);
         uint8_t* dst_slices[4] = {scaled_buf_.data(), nullptr, nullptr, nullptr};
         int dst_strides[4] = {dst_w_ * 2, 0, 0, 0};
-        sws_scale(sws_ctx_, frame_->data, frame_->linesize, 0, frame_->height, dst_slices, dst_strides);
+        sws_scale(sws_ctx_, src->data, src->linesize, 0, src->height, dst_slices, dst_strides);
 
         const size_t row_bytes = static_cast<size_t>(dst_w_) * 2;
         const size_t out_stride = static_cast<size_t>(out_w_) * 2;
@@ -196,10 +318,9 @@ bool VideoDecoder::decode_and_convert(const uint8_t* data,
             std::memcpy(dst_row, src_row, row_bytes);
         }
     } else {
-        // Cover: center-crop scaled image into out_w_ x out_h_
         uint8_t* dst_slices[4] = {scaled_buf_.data(), nullptr, nullptr, nullptr};
         int dst_strides[4] = {dst_w_ * 2, 0, 0, 0};
-        sws_scale(sws_ctx_, frame_->data, frame_->linesize, 0, frame_->height, dst_slices, dst_strides);
+        sws_scale(sws_ctx_, src->data, src->linesize, 0, src->height, dst_slices, dst_strides);
 
         int crop_x = ((dst_w_ - out_w_) / 2) & ~1;
         int crop_y = (dst_h_ - out_h_) / 2;

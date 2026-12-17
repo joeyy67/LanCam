@@ -102,6 +102,13 @@ git clone https://github.com/joeyy67/LanCam.git
 cd LanCam
 ./linux-receiver/scripts/install-service.sh
 ```
+*(Automatically uses NVIDIA CUDA NVDEC hardware decoding when available, with fast SIMD CPU fallback.)*
+
+#### Allow LanCam Through Your Firewall (if using UFW)
+```bash
+sudo ufw allow from 192.168.0.0/24 to any port 5942 proto tcp comment "LanCam"
+```
+*(Adjust `192.168.0.0/24` to match your LAN subnet, or use `sudo ufw allow 5942/tcp`.)*
 
 #### Verify Without an iPhone (Synthetic 1080p60 + 192 kbps AAC Test)
 ```bash

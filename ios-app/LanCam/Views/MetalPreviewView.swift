@@ -14,6 +14,7 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate {
     private var drawPending = false
     private var isActive = true
     private var isPreviewEnabled = true
+    private var mirrorPreviewHorizontally = false
 
     init(device: MTLDevice?, ciContext: CIContext) {
         self.ciContext = ciContext
@@ -41,6 +42,19 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate {
         lock.lock()
         isPreviewEnabled = enabled
         let shouldRedraw = enabled && isActive && latestImage != nil && !drawPending
+        if shouldRedraw { drawPending = true }
+        lock.unlock()
+
+        if shouldRedraw {
+            dispatchMainDraw()
+        }
+    }
+
+    func setPreviewMirrored(_ mirrored: Bool) {
+        lock.lock()
+        let changed = (mirrorPreviewHorizontally != mirrored)
+        mirrorPreviewHorizontally = mirrored
+        let shouldRedraw = changed && isActive && isPreviewEnabled && latestImage != nil && !drawPending
         if shouldRedraw { drawPending = true }
         lock.unlock()
 
@@ -90,11 +104,12 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate {
         lock.lock()
         let active = isActive && isPreviewEnabled
         let img = latestImage
+        let mirrorPreview = mirrorPreviewHorizontally
         lock.unlock()
 
         guard active,
               view.window != nil,
-              let image = img,
+              var image = img,
               let commandQueue,
               let drawable = view.currentDrawable,
               let commandBuffer = commandQueue.makeCommandBuffer() else {
@@ -105,6 +120,14 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate {
         guard drawableSize.width > 0, drawableSize.height > 0,
               image.extent.width > 0, image.extent.height > 0 else {
             return
+        }
+
+        // Mirror ONLY the on-phone selfie preview (like iPhone Camera / FaceTime)
+        // without altering the true unmirrored webcam stream sent to PC / Discord / OBS.
+        if mirrorPreview {
+            image = image.transformed(
+                by: CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: image.extent.minX + image.extent.maxX, ty: 0)
+            )
         }
 
         // Aspect-fit transformed image inside drawable

@@ -178,13 +178,16 @@ final class CameraEngine: NSObject, ObservableObject {
                 changed = true
             }
             self.activeVideoOrientation = target
-            let shouldMirror = (self.activeVideoDevice?.position == .front)
+            let isFront = (self.activeVideoDevice?.position == .front)
+            self.previewRenderer.setPreviewMirrored(isFront)
             if conn.isVideoMirroringSupported {
                 if conn.automaticallyAdjustsVideoMirroring {
                     conn.automaticallyAdjustsVideoMirroring = false
                 }
-                if conn.isVideoMirrored != shouldMirror {
-                    conn.isVideoMirrored = shouldMirror
+                // Always stream unmirrored real-world video to PC/OBS/Discord
+                // (Discord mirrors your own self-preview automatically, and viewers see readable text).
+                if conn.isVideoMirrored != false {
+                    conn.isVideoMirrored = false
                     changed = true
                 }
             }
@@ -549,8 +552,8 @@ final class CameraEngine: NSObject, ObservableObject {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
         let audioSession = AVAudioSession.sharedInstance()
         do {
-            // .measurement mode keeps flat 48 kHz studio response without voice-call bandwidth squeezing
-            try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.mixWithOthers, .defaultToSpeaker])
+            // .videoRecording selects iPhone's camera-matched beamformed mic array & studio preamp at 48 kHz
+            try audioSession.setCategory(.playAndRecord, mode: .videoRecording, options: [.mixWithOthers, .defaultToSpeaker])
             try audioSession.setPreferredSampleRate(48_000.0)
             try audioSession.setPreferredIOBufferDuration(0.005) // 5 ms hardware buffer for minimal latency
             try audioSession.setActive(true)
@@ -639,10 +642,11 @@ final class CameraEngine: NSObject, ObservableObject {
                 }
                 if conn.isVideoMirroringSupported {
                     // Must disable automatic mirroring before setting isVideoMirrored (otherwise AVFoundation throws NSException).
-                    // Front camera defaults to natural selfie mirror; back camera is unmirrored.
+                    // Stream unmirrored real-world video to PC/OBS/Discord; mirror ONLY the on-phone selfie preview for Front camera.
                     conn.automaticallyAdjustsVideoMirroring = false
-                    conn.isVideoMirrored = (cam.position == .front)
+                    conn.isVideoMirrored = false
                 }
+                self.previewRenderer.setPreviewMirrored(cam.position == .front)
                 if conn.isVideoStabilizationSupported {
                     switch stabChoice {
                     case .off: conn.preferredVideoStabilizationMode = .off
@@ -661,6 +665,9 @@ final class CameraEngine: NSObject, ObservableObject {
             }
 
             self.session.commitConfiguration()
+
+            // Re-lock camera frame duration after commitConfiguration so 60 fps sticks reliably
+            self.lockFrameRate(device: cam, targetFps: targetFps)
 
             self.videoEncoder.configure(fps: targetFps, bitrateMbps: bitrate, isHEVC: isHEVC)
             self.audioEncoder.configure(quality: audioQual, gain: micGain)
@@ -732,6 +739,23 @@ final class CameraEngine: NSObject, ObservableObject {
                 device.activeVideoMinFrameDuration = clamped
                 device.activeVideoMaxFrameDuration = clamped
             }
+            device.unlockForConfiguration()
+        } catch {}
+    }
+
+    private func lockFrameRate(device: AVCaptureDevice, targetFps: Int) {
+        let targetRate = Double(targetFps)
+        let ranges = device.activeFormat.videoSupportedFrameRateRanges
+        guard let range = ranges.first(where: { $0.minFrameRate <= targetRate + 0.5 && $0.maxFrameRate >= targetRate - 0.5 })
+            ?? ranges.max(by: { $0.maxFrameRate < $1.maxFrameRate }) else {
+            return
+        }
+        do {
+            try device.lockForConfiguration()
+            let desired = CMTime(value: 1, timescale: CMTimeScale(max(1, targetFps)))
+            let clamped = CMTimeMaximum(range.minFrameDuration, CMTimeMinimum(range.maxFrameDuration, desired))
+            device.activeVideoMinFrameDuration = clamped
+            device.activeVideoMaxFrameDuration = clamped
             device.unlockForConfiguration()
         } catch {}
     }

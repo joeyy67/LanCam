@@ -36,12 +36,15 @@ final class StreamClient {
     private var pingSeq: UInt32 = 0
     private var startMicros: UInt64 = LanCamProtocol.monotonicMicros()
 
-    // Rolling 1s TX stats
+    // Rolling 1s TX stats + smoothed display EMA
     private var statsWinStart: UInt64 = LanCamProtocol.monotonicMicros()
     private var winVideoBytes: UInt64 = 0
     private var winAudioBytes: UInt64 = 0
     private var winVideoFrames: UInt64 = 0
     private var localDroppedFrames: UInt64 = 0
+    private var emaVideoMbps: Double = 0.0
+    private var emaAudioKbps: Double = 0.0
+    private var emaFps: Double = 0.0
 
     private var pendingHello: HelloConfigPayload?
 
@@ -255,6 +258,9 @@ final class StreamClient {
         lock.lock()
         isConnected = false
         inFlightVideo = 0
+        emaVideoMbps = 0.0
+        emaAudioKbps = 0.0
+        emaFps = 0.0
         let old = connection
         connection = nil
         lock.unlock()
@@ -367,11 +373,19 @@ final class StreamClient {
     private func maybeFlushTxMetricsLocked() {
         let now = LanCamProtocol.monotonicMicros()
         let elapsedSec = Double(now &- statsWinStart) / 1_000_000.0
-        guard elapsedSec >= 0.5 else { return }
+        guard elapsedSec >= 1.0 else { return }
 
-        let vMbps = (Double(winVideoBytes) * 8.0) / (elapsedSec * 1_000_000.0)
-        let aKbps = (Double(winAudioBytes) * 8.0) / (elapsedSec * 1_000.0)
-        let fps = Double(winVideoFrames) / elapsedSec
+        let rawMbps = (Double(winVideoBytes) * 8.0) / (elapsedSec * 1_000_000.0)
+        let rawKbps = (Double(winAudioBytes) * 8.0) / (elapsedSec * 1_000.0)
+        let rawFps = Double(winVideoFrames) / elapsedSec
+
+        emaVideoMbps = emaVideoMbps <= 0.01 ? rawMbps : (emaVideoMbps * 0.65 + rawMbps * 0.35)
+        emaAudioKbps = emaAudioKbps <= 0.01 ? rawKbps : (emaAudioKbps * 0.65 + rawKbps * 0.35)
+        emaFps = emaFps <= 0.1 ? rawFps : (emaFps * 0.70 + rawFps * 0.30)
+
+        let vMbps = emaVideoMbps
+        let aKbps = emaAudioKbps
+        let fps = emaFps
 
         statsWinStart = now
         winVideoBytes = 0
