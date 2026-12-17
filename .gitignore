@@ -1,0 +1,20 @@
+# Linux receiver build outputs
+linux-receiver/build/
+*.o
+*.so
+
+# Xcode / macOS generated files
+ios-app/LanCam.xcodeproj/
+ios-app/build/
+ios-app/ipa_stage/
+ios-app/*.ipa
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local secrets / credentials (never commit Wi-Fi passwords)
+*.mobileconfig
+hostapd.conf

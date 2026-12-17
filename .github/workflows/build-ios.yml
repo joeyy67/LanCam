@@ -1,0 +1,72 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+    paths:
+      - "ios-app/**"
+      - ".github/workflows/build-ios.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Compile Unsigned LanCam.ipa (macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios-app
+        run: xcodegen generate
+
+      - name: Build Release .app (unsigned for SideStore / AltStore)
+        working-directory: ios-app
+        run: |
+          xcodebuild \
+            -project LanCam.xcodeproj \
+            -scheme LanCam \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package LanCam.ipa
+        working-directory: ios-app
+        run: |
+          rm -rf ipa_stage LanCam.ipa
+          mkdir -p ipa_stage/Payload
+          cp -R build/Build/Products/Release-iphoneos/LanCam.app ipa_stage/Payload/
+          cd ipa_stage
+          zip -qry ../LanCam.ipa Payload
+          ls -lh ../LanCam.ipa
+
+      - name: Upload LanCam.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanCam-ipa
+          path: ios-app/LanCam.ipa
+          retention-days: 90
+
+      - name: Publish GitHub Release (on tag or manual run)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('LanCam {0}', github.ref_name) || 'LanCam Latest Build' }}
+          files: ios-app/LanCam.ipa
+          make_latest: true
+          body: |
+            Unsigned `LanCam.ipa` compiled automatically from source for sideloading via **SideStore**, **AltStore**, or **iloader** (free 7-day Apple ID compatible — no paid Apple Developer account required).

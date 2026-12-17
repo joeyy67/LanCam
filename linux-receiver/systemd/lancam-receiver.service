@@ -1,0 +1,15 @@
+[Unit]
+Description=LanCam Ultra-Low-Latency iPhone Webcam & Mic Receiver
+After=pipewire.service pipewire-pulse.service avahi-daemon.service network-online.target
+Wants=pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStartPre=%h/.local/bin/lancam-setup-audio up
+ExecStart=%h/.local/bin/lancam-receiver --port 5942 --http-port 5943 --device /dev/video10 --device /dev/video11 --width 1920 --height 1080 --audio-sink lancam_mic
+ExecStopPost=%h/.local/bin/lancam-setup-audio down
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

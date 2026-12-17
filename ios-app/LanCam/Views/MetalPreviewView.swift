@@ -1,0 +1,104 @@
+import CoreImage
+import MetalKit
+import SwiftUI
+
+/// Ultra-low-latency GPU preview renderer backed by MTKView + shared CIContext.
+/// Renders the exact transformed frame (mirror V/H, rotate 0/90/180/270°) so
+/// the iPhone preview matches OBS / Discord 1:1.
+final class MetalPreviewRenderer: NSObject, MTKViewDelegate {
+    private let ciContext: CIContext
+    private let commandQueue: MTLCommandQueue?
+    private let lock = NSLock()
+    private var latestImage: CIImage?
+    private weak var mtkView: MTKView?
+
+    init(device: MTLDevice?, ciContext: CIContext) {
+        self.ciContext = ciContext
+        self.commandQueue = device?.makeCommandQueue()
+        super.init()
+    }
+
+    func attach(to view: MTKView) {
+        self.mtkView = view
+        view.delegate = self
+    }
+
+    func update(image: CIImage) {
+        lock.lock()
+        latestImage = image
+        lock.unlock()
+        mtkView?.draw()
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    func draw(in view: MTKView) {
+        lock.lock()
+        let img = latestImage
+        lock.unlock()
+
+        guard let image = img,
+              let commandQueue,
+              let drawable = view.currentDrawable,
+              let commandBuffer = commandQueue.makeCommandBuffer() else {
+            return
+        }
+
+        let drawableSize = view.drawableSize
+        guard drawableSize.width > 0, drawableSize.height > 0,
+              image.extent.width > 0, image.extent.height > 0 else {
+            return
+        }
+
+        // Aspect-fit transformed image inside drawable
+        let scaleX = drawableSize.width / image.extent.width
+        let scaleY = drawableSize.height / image.extent.height
+        let scale = min(scaleX, scaleY)
+
+        let scaledW = image.extent.width * scale
+        let scaledH = image.extent.height * scale
+        let offsetX = (drawableSize.width - scaledW) * 0.5
+        let offsetY = (drawableSize.height - scaledH) * 0.5
+
+        let positioned = image
+            .transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            .transformed(by: CGAffineTransform(translationX: offsetX, y: offsetY))
+
+        let bounds = CGRect(origin: .zero, size: drawableSize)
+        let background = CIImage(color: CIColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1.0)).cropped(to: bounds)
+        let composited = positioned.composited(over: background)
+
+        let destination = CIRenderDestination(
+            width: Int(drawableSize.width),
+            height: Int(drawableSize.height),
+            pixelFormat: view.colorPixelFormat,
+            commandBuffer: commandBuffer,
+            mtlTextureProvider: { drawable.texture }
+        )
+
+        _ = try? ciContext.startTask(toRender: composited, from: bounds, to: destination, at: .zero)
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
+    }
+}
+
+struct MetalPreviewView: UIViewRepresentable {
+    let renderer: MetalPreviewRenderer
+    let device: MTLDevice?
+
+    func makeUIView(context: Context) -> MTKView {
+        let view = MTKView(frame: .zero, device: device)
+        view.framebufferOnly = false
+        view.isPaused = true
+        view.enableSetNeedsDisplay = false
+        view.autoResizeDrawable = true
+        view.colorPixelFormat = .bgra8Unorm
+        view.clearColor = MTLClearColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1.0)
+        view.contentMode = .scaleAspectFit
+        renderer.attach(to: view)
+        return view
+    }
+
+    func updateUIView(_ uiView: MTKView, context: Context) {}
+}
