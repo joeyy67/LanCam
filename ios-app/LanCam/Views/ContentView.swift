@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -26,11 +27,13 @@ struct ContentView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
 
-            // Live GPU-transformed Metal Preview (matches PC output 1:1)
-            GeometryReader { geo in
+            ZStack {
+                Color.black.ignoresSafeArea()
+
+                // Live GPU-transformed Metal Preview (matches PC output 1:1)
                 MetalPreviewView(renderer: engine.previewRenderer, device: engine.processor.mtlDevice)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
@@ -71,108 +74,68 @@ struct ContentView: View {
                         .position(pt)
                         .transition(.scale.combined(with: .opacity))
                 }
-            }
 
-            // Permission Error Banner
-            if let err = engine.permissionError {
-                VStack(spacing: 12) {
-                    Image(systemName: "camera.badge.ellipsis")
-                        .font(.system(size: 40))
-                        .foregroundColor(.yellow)
-                    Text(err)
-                        .multilineTextAlignment(.center)
-                        .foregroundColor(.white)
-                    Button("Open Settings") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(url)
+                // Permission Error Banner
+                if let err = engine.permissionError {
+                    VStack(spacing: 12) {
+                        Image(systemName: "camera.badge.ellipsis")
+                            .font(.system(size: 40))
+                            .foregroundColor(.yellow)
+                        Text(err)
+                            .multilineTextAlignment(.center)
+                            .foregroundColor(.white)
+                        Button("Open Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
                         }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .padding(24)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                    .padding()
                 }
-                .padding(24)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
-                .padding()
-            }
 
-            // Studio HUD & Controls Overlay
-            if !oledBlackout {
-                VStack {
-                    HStack(alignment: .top) {
-                        TelemetryHUD(telemetry: telemetry, settings: settings)
-                        Spacer()
-                        // Quick Bonjour server badge when discovered & idle
-                        if !telemetry.connectionState.isActive, let first = bonjour.servers.first {
-                            Button {
-                                engine.connectToServer(first)
-                            } label: {
-                                Label(first.name, systemImage: "bolt.horizontal.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(.black)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 7)
-                                    .background(Color.cyan, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
+                // Studio HUD & Controls Overlay (respects safe area so notch never clips controls)
+                if !oledBlackout {
+                    if isLandscape {
+                        landscapeOverlay
+                    } else {
+                        portraitOverlay
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 10)
-
-                    Spacer()
-
-                    VStack(spacing: 10) {
-                        if telemetry.maxZoom > telemetry.minZoom + 0.05 {
-                            ZoomControlView(telemetry: telemetry) { zoom in
-                                engine.setDisplayZoom(zoom)
-                            }
-                        }
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            QuickControlsBar(
-                                settings: settings,
-                                telemetry: telemetry,
-                                engine: engine,
-                                onOpenSettings: { showSettings = true },
-                                onToggleOLEDBlackout: {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        oledBlackout = true
-                                    }
+                } else {
+                    // OLED Screen Saver Mode: pure #000000 black to save power & heat during long streams
+                    Color.black
+                        .ignoresSafeArea()
+                        .overlay(
+                            VStack(spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(telemetry.connectionState.isConnected ? Color.red.opacity(0.6) : Color.gray.opacity(0.4))
+                                        .frame(width: 7, height: 7)
+                                    Text(telemetry.connectionState.isConnected
+                                         ? String(format: "LIVE • %.1f Mbps • %.0f ms • %.0f fps",
+                                                  telemetry.txVideoMbps,
+                                                  telemetry.estimatedTotalLatencyMs,
+                                                  telemetry.txFps)
+                                         : "OLED DIM • TAP ANYWHERE TO WAKE")
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.28))
                                 }
-                            )
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 10)
-                }
-            } else {
-                // OLED Screen Saver Mode: pure #000000 black to save power & heat during long streams
-                Color.black
-                    .ignoresSafeArea()
-                    .overlay(
-                        VStack(spacing: 6) {
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(telemetry.connectionState.isConnected ? Color.red.opacity(0.6) : Color.gray.opacity(0.4))
-                                    .frame(width: 7, height: 7)
-                                Text(telemetry.connectionState.isConnected
-                                     ? String(format: "LIVE • %.1f Mbps • %.0f ms • %.0f fps",
-                                              telemetry.txVideoMbps,
-                                              telemetry.estimatedTotalLatencyMs,
-                                              telemetry.txFps)
-                                     : "OLED DIM • TAP ANYWHERE TO WAKE")
-                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                    .foregroundColor(.white.opacity(0.28))
+                                Text("Tap screen to restore preview")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.white.opacity(0.16))
                             }
-                            Text("Tap screen to restore preview")
-                                .font(.system(size: 10))
-                                .foregroundColor(.white.opacity(0.16))
+                        )
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                oledBlackout = false
+                            }
                         }
-                    )
-                    .onTapGesture {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            oledBlackout = false
-                        }
-                    }
+                }
+            }
+            .onChange(of: geo.size) { _ in
+                engine.updateVideoOrientation()
             }
         }
         .statusBarHidden(true)
@@ -187,6 +150,7 @@ struct ContentView: View {
         }
         .onAppear {
             engine.start()
+            engine.updateVideoOrientation()
         }
         .onDisappear {
             engine.stop()
@@ -198,6 +162,7 @@ struct ContentView: View {
             switch newPhase {
             case .active:
                 engine.handleSceneActive()
+                engine.updateVideoOrientation()
             case .inactive:
                 engine.handleSceneInactive(isBackground: false)
             case .background:
@@ -206,8 +171,122 @@ struct ContentView: View {
                 break
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            engine.updateVideoOrientation()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                engine.updateVideoOrientation()
+            }
+        }
         .onReceive(bonjour.$servers) { servers in
             engine.tryAutoConnectIfNeeded(discovered: servers)
+        }
+    }
+
+    // MARK: - Portrait Layout
+
+    private var portraitOverlay: some View {
+        VStack {
+            HStack(alignment: .top) {
+                TelemetryHUD(telemetry: telemetry, settings: settings)
+                Spacer()
+                quickConnectBadge
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+
+            Spacer()
+
+            VStack(spacing: 10) {
+                if telemetry.maxZoom > telemetry.minZoom + 0.05 {
+                    ZoomControlView(telemetry: telemetry) { zoom in
+                        engine.setDisplayZoom(zoom)
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    QuickControlsBar(
+                        settings: settings,
+                        telemetry: telemetry,
+                        engine: engine,
+                        compact: false,
+                        onOpenSettings: { showSettings = true },
+                        onToggleOLEDBlackout: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                oledBlackout = true
+                            }
+                        }
+                    )
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
+        }
+    }
+
+    // MARK: - Landscape Layout (Clean, Unobstructed 16:9 Studio View)
+
+    private var landscapeOverlay: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 10) {
+                TelemetryHUD(telemetry: telemetry, settings: settings)
+
+                Spacer(minLength: 8)
+
+                VStack(alignment: .trailing, spacing: 6) {
+                    quickConnectBadge
+
+                    if telemetry.maxZoom > telemetry.minZoom + 0.05 {
+                        ZoomControlView(telemetry: telemetry, compact: true) { zoom in
+                            engine.setDisplayZoom(zoom)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+
+            Spacer(minLength: 0)
+
+            ViewThatFits(in: .horizontal) {
+                landscapeControlsBar
+                ScrollView(.horizontal, showsIndicators: false) {
+                    landscapeControlsBar
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 6)
+        }
+    }
+
+    private var landscapeControlsBar: some View {
+        QuickControlsBar(
+            settings: settings,
+            telemetry: telemetry,
+            engine: engine,
+            compact: true,
+            onOpenSettings: { showSettings = true },
+            onToggleOLEDBlackout: {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    oledBlackout = true
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var quickConnectBadge: some View {
+        if !telemetry.connectionState.isActive, let first = bonjour.servers.first {
+            Button {
+                engine.connectToServer(first)
+            } label: {
+                Label(first.name, systemImage: "bolt.horizontal.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.cyan, in: Capsule())
+            }
+            .buttonStyle(.plain)
         }
     }
 }

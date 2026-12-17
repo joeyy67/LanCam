@@ -30,6 +30,7 @@ final class CameraEngine: NSObject, ObservableObject {
     private let streamClient = StreamClient()
 
     private var displayZoomDivisor: CGFloat = 1.0
+    private var activeVideoOrientation: AVCaptureVideoOrientation = .portrait
     private var healthTimer: Timer?
     private var hasStarted = false
     private var hasAttemptedAutoConnect = false
@@ -150,6 +151,62 @@ final class CameraEngine: NSObject, ObservableObject {
     @MainActor
     func setPreviewEnabled(_ enabled: Bool) {
         previewRenderer.setPreviewEnabled(enabled)
+    }
+
+    @MainActor
+    func updateVideoOrientation() {
+        let target = currentVideoOrientation()
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            guard let conn = self.videoOutput.connection(with: .video),
+                  conn.isVideoOrientationSupported else {
+                self.activeVideoOrientation = target
+                return
+            }
+            var changed = false
+            if conn.videoOrientation != target {
+                conn.videoOrientation = target
+                changed = true
+            }
+            self.activeVideoOrientation = target
+            let shouldMirror = (self.activeVideoDevice?.position == .front)
+            if conn.isVideoMirroringSupported {
+                if conn.automaticallyAdjustsVideoMirroring {
+                    conn.automaticallyAdjustsVideoMirroring = false
+                }
+                if conn.isVideoMirrored != shouldMirror {
+                    conn.isVideoMirrored = shouldMirror
+                    changed = true
+                }
+            }
+            if changed {
+                self.videoEncoder.requestKeyframe()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.streamClient.updateHello(self.buildHelloPayload())
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func currentVideoOrientation() -> AVCaptureVideoOrientation {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        switch scene?.interfaceOrientation {
+        case .portrait:
+            return .portrait
+        case .portraitUpsideDown:
+            return .portraitUpsideDown
+        case .landscapeLeft:
+            return .landscapeLeft
+        case .landscapeRight:
+            return .landscapeRight
+        default:
+            return .portrait
+        }
     }
 
     // MARK: - Streaming Connection
@@ -431,8 +488,10 @@ final class CameraEngine: NSObject, ObservableObject {
 
     @MainActor
     private func buildHelloPayload() -> HelloConfigPayload {
+        let orientation = currentVideoOrientation()
+        let baseIsPortrait = (orientation == .portrait || orientation == .portraitUpsideDown)
         let turns = ((settings.rotationQuarterTurns % 4) + 4) % 4
-        let swapped = (turns % 2 == 1)
+        let swapped = (turns % 2 == 1) != baseIsPortrait
         let w = swapped ? settings.resolution.height : settings.resolution.width
         let h = swapped ? settings.resolution.width : settings.resolution.height
         return HelloConfigPayload(
@@ -499,6 +558,7 @@ final class CameraEngine: NSObject, ObservableObject {
         let stabChoice = settings.stabilization
         let audioQual = settings.audioQuality
         let micGain = settings.micGain
+        let desiredOrientation = currentVideoOrientation()
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -565,7 +625,14 @@ final class CameraEngine: NSObject, ObservableObject {
 
             if let conn = self.videoOutput.connection(with: .video) {
                 if conn.isVideoOrientationSupported {
-                    conn.videoOrientation = .landscapeRight
+                    conn.videoOrientation = desiredOrientation
+                    self.activeVideoOrientation = desiredOrientation
+                }
+                if conn.isVideoMirroringSupported {
+                    // Must disable automatic mirroring before setting isVideoMirrored (otherwise AVFoundation throws NSException).
+                    // Front camera defaults to natural selfie mirror; back camera is unmirrored.
+                    conn.automaticallyAdjustsVideoMirroring = false
+                    conn.isVideoMirrored = (cam.position == .front)
                 }
                 if conn.isVideoStabilizationSupported {
                     switch stabChoice {

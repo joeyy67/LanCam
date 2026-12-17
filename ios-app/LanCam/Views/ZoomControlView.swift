@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ZoomControlView: View {
     @ObservedObject var telemetry: TelemetryModel
+    var compact: Bool = false
     let onSelectZoom: (CGFloat) -> Void
 
     private var presets: [CGFloat] {
@@ -15,17 +16,17 @@ struct ZoomControlView: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: compact ? 5 : 8) {
             ForEach(presets, id: \.self) { factor in
                 let selected = abs(telemetry.currentZoom - factor) < 0.12
                 Button {
                     onSelectZoom(factor)
                 } label: {
                     Text(formatZoom(factor))
-                        .font(.system(size: 12, weight: selected ? .bold : .medium, design: .monospaced))
+                        .font(.system(size: compact ? 11 : 12, weight: selected ? .bold : .medium, design: .monospaced))
                         .foregroundColor(selected ? .black : .white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, compact ? 7 : 9)
+                        .padding(.vertical, compact ? 4 : 5)
                         .background(
                             Capsule().fill(selected ? Color.yellow : Color.black.opacity(0.45))
                         )
@@ -43,15 +44,15 @@ struct ZoomControlView: View {
                 in: sliderMin...sliderMax
             )
             .tint(.yellow)
-            .frame(maxWidth: 130)
+            .frame(maxWidth: compact ? 95 : 130)
 
             Text(String(format: "%.1fx", telemetry.currentZoom))
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .font(.system(size: compact ? 10.5 : 11, weight: .semibold, design: .monospaced))
                 .foregroundColor(.yellow)
-                .frame(width: 36, alignment: .trailing)
+                .frame(width: compact ? 32 : 36, alignment: .trailing)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, compact ? 9 : 12)
+        .padding(.vertical, compact ? 4 : 6)
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
     }

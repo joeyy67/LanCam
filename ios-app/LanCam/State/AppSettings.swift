@@ -70,11 +70,19 @@ enum CameraLensChoice: String, CaseIterable, Identifiable {
     case front = "Front Camera"
 
     var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .backDualWide: return "Back Camera (0.5x–5x)"
+        case .backWide: return "Back Wide Only (1x)"
+        case .backUltraWide: return "Back Ultra-Wide Only (0.5x)"
+        case .front: return "Front Camera"
+        }
+    }
     var shortLabel: String {
         switch self {
-        case .backDualWide: return "Dual"
-        case .backWide: return "Wide"
-        case .backUltraWide: return "Ultra"
+        case .backDualWide: return "Back"
+        case .backWide: return "Back 1x"
+        case .backUltraWide: return "Back .5x"
         case .front: return "Front"
         }
     }
@@ -137,6 +145,18 @@ final class AppSettings: ObservableObject {
     @AppStorage("rotationQuarterTurns") var rotationQuarterTurns: Int = 0
 
     @AppStorage("showDetailedHUD") var showDetailedHUD: Bool = false
+    @AppStorage("settingsSchemaVersion") var settingsSchemaVersion: Int = 0
+
+    init() {
+        // v1.0.2 introduces automatic portrait/landscape orientation & natural front-cam mirroring.
+        // Reset legacy manual rotation/flip workarounds once on upgrade.
+        if settingsSchemaVersion < 2 {
+            flipVertical = false
+            flipHorizontal = false
+            rotationQuarterTurns = 0
+            settingsSchemaVersion = 2
+        }
+    }
 
     var resolution: VideoResolutionPreset {
         get { VideoResolutionPreset(rawValue: resolutionRaw) ?? .fhd1080 }

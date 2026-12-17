@@ -77,7 +77,14 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        lock.lock()
+        let shouldRedraw = isActive && isPreviewEnabled && latestImage != nil
+        lock.unlock()
+        if shouldRedraw && view.window != nil {
+            view.draw()
+        }
+    }
 
     func draw(in view: MTKView) {
         lock.lock()

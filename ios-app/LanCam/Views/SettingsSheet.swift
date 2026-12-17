@@ -179,7 +179,7 @@ struct SettingsSheet: View {
                         set: { settings.cameraLens = $0; engine.reconfigureCamera() }
                     )) {
                         ForEach(CameraLensChoice.allCases) { lens in
-                            Text(lens.rawValue).tag(lens)
+                            Text(lens.displayName).tag(lens)
                         }
                     }
 

@@ -48,17 +48,11 @@ final class VideoProcessor {
             return (pixelBuffer, image)
         }
 
-        // Exact integer transforms (avoids cos(pi/2) floating-point rounding drift)
+        // Exact integer transforms (avoids cos(pi/2) floating-point rounding drift).
+        // IMPORTANT: Apply rotation FIRST, then Flip H / Flip V in final display coordinates
+        // so Flip H always mirrors left-right and Flip V always mirrors top-bottom at any rotation.
         var w = CGFloat(CVPixelBufferGetWidth(pixelBuffer))
         var h = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
-
-        if flipHorizontal {
-            image = image.transformed(by: CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: w, ty: 0))
-        }
-
-        if flipVertical {
-            image = image.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h))
-        }
 
         switch turns {
         case 1: // 90° clockwise in CoreImage Y-up space
@@ -71,6 +65,14 @@ final class VideoProcessor {
             swap(&w, &h)
         default:
             break
+        }
+
+        if flipHorizontal {
+            image = image.transformed(by: CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: w, ty: 0))
+        }
+
+        if flipVertical {
+            image = image.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h))
         }
 
         stateLock.lock()
