@@ -288,7 +288,11 @@ final class CameraEngine: NSObject, ObservableObject {
             bitrateMbps: settings.videoBitrateMbps,
             isHEVC: settings.videoCodec.isHEVC
         )
-        audioEncoder.configure(quality: settings.audioQuality, gain: settings.micGain)
+        audioEncoder.configure(
+            isPCM: settings.audioCodecMode.isPCM,
+            bitrateKbps: settings.effectiveAudioBitrateKbps,
+            gain: settings.micGain
+        )
         streamClient.updateHello(buildHelloPayload())
     }
 
@@ -514,10 +518,10 @@ final class CameraEngine: NSObject, ObservableObject {
             fps: settings.fps,
             video_bitrate_kbps: Int(settings.videoBitrateMbps * 1000),
             audio_enabled: settings.audioEnabled,
-            audio_codec: settings.audioQuality.wireCodec,
+            audio_codec: settings.audioCodecMode.wireCodec,
             audio_sample_rate: 48000,
             audio_channels: 1,
-            audio_bitrate_kbps: settings.audioQuality.bitrateKbps
+            audio_bitrate_kbps: settings.effectiveAudioBitrateKbps
         )
     }
 
@@ -568,7 +572,8 @@ final class CameraEngine: NSObject, ObservableObject {
         let bitrate = settings.videoBitrateMbps
         let isHEVC = settings.videoCodec.isHEVC
         let stabChoice = settings.stabilization
-        let audioQual = settings.audioQuality
+        let audioIsPCM = settings.audioCodecMode.isPCM
+        let audioBitrateKbps = settings.effectiveAudioBitrateKbps
         let micGain = settings.micGain
         let desiredOrientation = currentVideoOrientation()
 
@@ -670,7 +675,7 @@ final class CameraEngine: NSObject, ObservableObject {
             self.lockFrameRate(device: cam, targetFps: targetFps)
 
             self.videoEncoder.configure(fps: targetFps, bitrateMbps: bitrate, isHEVC: isHEVC)
-            self.audioEncoder.configure(quality: audioQual, gain: micGain)
+            self.audioEncoder.configure(isPCM: audioIsPCM, bitrateKbps: audioBitrateKbps, gain: micGain)
 
             if !self.session.isRunning {
                 self.session.startRunning()

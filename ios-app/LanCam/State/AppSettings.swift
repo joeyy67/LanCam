@@ -33,6 +33,15 @@ enum VideoCodecChoice: String, CaseIterable, Identifiable {
     var isHEVC: Bool { self == .hevc }
 }
 
+enum AudioCodecMode: String, CaseIterable, Identifiable {
+    case aac = "AAC-LC"
+    case pcm = "Lossless PCM"
+
+    var id: String { rawValue }
+    var isPCM: Bool { self == .pcm }
+    var wireCodec: String { isPCM ? "pcm_s16le" : "aac" }
+}
+
 enum AudioQualityPreset: String, CaseIterable, Identifiable {
     case aac128 = "AAC 128k"
     case aac192 = "AAC 192k"
@@ -137,6 +146,8 @@ final class AppSettings: ObservableObject {
 
     @AppStorage("audioEnabled") var audioEnabled: Bool = true
     @AppStorage("audioQuality") var audioQualityRaw: String = AudioQualityPreset.aac192.rawValue
+    @AppStorage("audioCodecMode") var audioCodecModeRaw: String = AudioCodecMode.aac.rawValue
+    @AppStorage("audioBitrateKbps") var audioBitrateKbps: Double = 256.0
     @AppStorage("micGain") var micGain: Double = 1.0
 
     @AppStorage("cameraLens") var cameraLensRaw: String = CameraLensChoice.backDualWide.rawValue
@@ -171,6 +182,15 @@ final class AppSettings: ObservableObject {
     var audioQuality: AudioQualityPreset {
         get { AudioQualityPreset(rawValue: audioQualityRaw) ?? .aac192 }
         set { audioQualityRaw = newValue.rawValue; objectWillChange.send() }
+    }
+
+    var audioCodecMode: AudioCodecMode {
+        get { AudioCodecMode(rawValue: audioCodecModeRaw) ?? .aac }
+        set { audioCodecModeRaw = newValue.rawValue; objectWillChange.send() }
+    }
+
+    var effectiveAudioBitrateKbps: Int {
+        audioCodecMode.isPCM ? 768 : max(128, min(320, Int(audioBitrateKbps.rounded())))
     }
 
     var cameraLens: CameraLensChoice {

@@ -21,6 +21,15 @@ struct TelemetryHUD: View {
         }
     }
 
+    private var liveAudioKbps: Double {
+        max(telemetry.txAudioKbps, telemetry.rxAudioKbps)
+    }
+
+    private var compactAudioRateText: String {
+        if !telemetry.connectionState.isConnected { return "--M" }
+        return String(format: "%.2fM", liveAudioKbps / 1000.0)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Compact always-visible telemetry pill
@@ -29,7 +38,7 @@ struct TelemetryHUD: View {
                     settings.showDetailedHUD.toggle()
                 }
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Circle()
                         .fill(statusColor)
                         .frame(width: 8, height: 8)
@@ -41,32 +50,42 @@ struct TelemetryHUD: View {
 
                     Divider().frame(height: 12).background(Color.white.opacity(0.25))
 
-                    Label {
-                        Text(String(format: "%.1f Mbps", telemetry.txVideoMbps))
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    } icon: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 11))
+                    HStack(spacing: 3) {
+                        Image(systemName: "video.fill")
+                            .font(.system(size: 10))
                             .foregroundColor(.cyan)
+                        Text(String(format: "%.1fM", telemetry.txVideoMbps))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    }
+
+                    if settings.audioEnabled {
+                        Divider().frame(height: 12).background(Color.white.opacity(0.25))
+                        HStack(spacing: 3) {
+                            Image(systemName: "mic.fill")
+                                .font(.system(size: 10))
+                                .foregroundColor(.green)
+                            Text(compactAudioRateText)
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        }
                     }
 
                     Divider().frame(height: 12).background(Color.white.opacity(0.25))
 
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 10))
                             .foregroundColor(latencyColor)
                         Text(telemetry.connectionState.isConnected
-                             ? String(format: "%.0f ms", telemetry.estimatedTotalLatencyMs)
-                             : "-- ms")
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                             ? String(format: "%.0fms", telemetry.estimatedTotalLatencyMs)
+                             : "--ms")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundColor(latencyColor)
                     }
 
                     Divider().frame(height: 12).background(Color.white.opacity(0.25))
 
-                    Text(String(format: "%.0f fps", telemetry.txFps))
-                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    Text(String(format: "%.0ffps", telemetry.txFps))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundColor(.white.opacity(0.9))
 
                     if settings.audioEnabled {
@@ -78,8 +97,10 @@ struct TelemetryHUD: View {
                         .font(.system(size: 10, weight: .bold))
                         .foregroundColor(.white.opacity(0.6))
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
                 .foregroundColor(.white)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 11)
                 .padding(.vertical, 7)
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
@@ -111,7 +132,7 @@ struct TelemetryHUD: View {
                     HStack(spacing: 14) {
                         StatCell(title: "VIDEO", value: String(format: "%.2f Mbps", telemetry.txVideoMbps))
                         StatCell(title: "AUDIO", value: settings.audioEnabled
-                                 ? String(format: "%.0f kbps", max(telemetry.txAudioKbps, telemetry.rxAudioKbps))
+                                 ? String(format: "%.2fM (%.0fk)", liveAudioKbps / 1000.0, liveAudioKbps)
                                  : "MUTED")
                         StatCell(title: "PC FPS", value: String(format: "%.1f", telemetry.rxFps))
                         StatCell(title: "BATT", value: "\(Int((telemetry.batteryLevel * 100).rounded()))% \(telemetry.thermalLabel)")

@@ -9,7 +9,8 @@ final class AudioEncoder {
 
     private static let noMoreDataStatus: OSStatus = 0x6E6F_6461 // 'noda'
 
-    private var quality: AudioQualityPreset = .aac192
+    private var isPCMMode: Bool = false
+    private var targetBitrateBps: UInt32 = 256_000
     private var gain: Float = 1.0
     private var converter: AudioConverterRef?
     private var configuredRate: Double = 0
@@ -28,10 +29,12 @@ final class AudioEncoder {
         invalidate()
     }
 
-    func configure(quality: AudioQualityPreset, gain: Double) {
+    func configure(isPCM: Bool, bitrateKbps: Int, gain: Double) {
         lock.lock()
-        let changed = (self.quality != quality)
-        self.quality = quality
+        let clampedBps = UInt32(max(128, min(320, bitrateKbps)) * 1000)
+        let changed = (self.isPCMMode != isPCM) || (!isPCM && self.targetBitrateBps != clampedBps)
+        self.isPCMMode = isPCM
+        self.targetBitrateBps = clampedBps
         self.gain = Float(max(0.25, min(3.0, gain)))
         if changed {
             teardownConverterLocked()
@@ -98,7 +101,8 @@ final class AudioEncoder {
 
         lock.lock()
         let currentGain = self.gain
-        let currentQuality = self.quality
+        let currentIsPCM = self.isPCMMode
+        let currentTargetBps = self.targetBitrateBps
         lock.unlock()
 
         var samples: [Int16] = []
@@ -184,7 +188,7 @@ final class AudioEncoder {
             pcmRing.removeFirst(pcmRing.count - maxRingSamples)
         }
 
-        if currentQuality.isPCM {
+        if currentIsPCM {
             // Send low-latency 10 ms chunks (480 frames @ 48 kHz)
             let chunkSamples = 480 * Int(channels)
             while pcmRing.count >= chunkSamples {
@@ -202,7 +206,7 @@ final class AudioEncoder {
 
         // AAC-LC requires 1024-frame blocks plus lookahead (~1024 frames) for MDCT overlap.
         // Keeping >= 2048 frames buffered avoids spurious EOF/underrun artifacts in AudioConverter.
-        ensureAACConverterLocked(sampleRate: sampleRate, channels: channels, bitrate: currentQuality.bitrateBps)
+        ensureAACConverterLocked(sampleRate: sampleRate, channels: channels, bitrate: currentTargetBps)
         let minBufferedSamples = 2048 * Int(channels)
         while pcmRing.count >= minBufferedSamples {
             let chunkCount = min(pcmRing.count, 4096 * Int(channels))

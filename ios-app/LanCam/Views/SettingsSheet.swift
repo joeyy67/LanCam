@@ -144,12 +144,39 @@ struct SettingsSheet: View {
                         set: { settings.audioEnabled = $0; engine.applyEncoderSettings() }
                     ))
 
-                    Picker("Audio Quality", selection: Binding(
-                        get: { settings.audioQuality },
-                        set: { settings.audioQuality = $0; engine.applyEncoderSettings() }
+                    Picker("Audio Mode", selection: Binding(
+                        get: { settings.audioCodecMode },
+                        set: { settings.audioCodecMode = $0; engine.applyEncoderSettings() }
                     )) {
-                        ForEach(AudioQualityPreset.allCases) { preset in
-                            Text(preset.rawValue).tag(preset)
+                        ForEach(AudioCodecMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if settings.audioCodecMode.isPCM {
+                        HStack {
+                            Text("Audio Bitrate")
+                            Spacer()
+                            Text("0.77 Mbps (768 kbps • Uncompressed)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                    } else {
+                        VStack(alignment: .leading) {
+                            HStack {
+                                Text("Audio Bitrate")
+                                Spacer()
+                                Text(String(format: "%.2f Mbps (%d kbps)",
+                                            settings.audioBitrateKbps / 1000.0,
+                                            Int(settings.audioBitrateKbps.rounded())))
+                                    .font(.body.monospacedDigit())
+                            }
+                            Slider(value: $settings.audioBitrateKbps, in: 128...320, step: 16) { editing in
+                                if !editing {
+                                    engine.applyEncoderSettings()
+                                }
+                            }
                         }
                     }
 
@@ -169,7 +196,7 @@ struct SettingsSheet: View {
                 } header: {
                     Text("Audio Stream (48 kHz)")
                 } footer: {
-                    Text("AAC 192k–320k gives crisp studio audio with tiny bandwidth. PCM Lossless (768 kbps) eliminates codec framing delay (~10 ms chunks).")
+                    Text("Use Lossless PCM (0.77 Mbps) for zero-compression studio mic audio (~10 ms chunks), or tune AAC-LC from 0.13 to 0.32 Mbps (128–320 kbps). Note: Discord's Krisp/Noise Suppression also compresses mic audio if enabled in Vesktop.")
                 }
 
                 // MARK: - Camera Optics & Transforms
