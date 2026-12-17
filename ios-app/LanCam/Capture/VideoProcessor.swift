@@ -4,15 +4,19 @@ import Foundation
 import Metal
 
 /// Hardware-accelerated Metal/CoreImage transform pipeline.
-/// Performs instant glitch-free Mirror V, Mirror H, and 0/90/180/270° rotation
+/// Performs exact integer-matrix Mirror V, Mirror H, and 0/90/180/270° rotation
 /// on a pooled NV12 CVPixelBuffer (~0.4 ms on A14) or zero-copy passthrough when identity.
 final class VideoProcessor {
     let mtlDevice: MTLDevice?
     let ciContext: CIContext
 
+    private let stateLock = NSLock()
+    private var isActive = true
+
     private var pool: CVPixelBufferPool?
     private var poolWidth: Int = 0
     private var poolHeight: Int = 0
+    private let colorSpace = CGColorSpaceCreateDeviceRGB()
 
     init() {
         let device = MTLCreateSystemDefaultDevice()
@@ -27,6 +31,12 @@ final class VideoProcessor {
         }
     }
 
+    func setActive(_ active: Bool) {
+        stateLock.lock()
+        isActive = active
+        stateLock.unlock()
+    }
+
     func process(pixelBuffer: CVPixelBuffer,
                  flipVertical: Bool,
                  flipHorizontal: Bool,
@@ -38,34 +48,48 @@ final class VideoProcessor {
             return (pixelBuffer, image)
         }
 
+        // Exact integer transforms (avoids cos(pi/2) floating-point rounding drift)
+        var w = CGFloat(CVPixelBufferGetWidth(pixelBuffer))
+        var h = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
+
         if flipHorizontal {
-            image = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1))
-            image = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX,
-                                                            y: -image.extent.minY))
+            image = image.transformed(by: CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: w, ty: 0))
         }
 
         if flipVertical {
-            image = image.transformed(by: CGAffineTransform(scaleX: 1, y: -1))
-            image = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX,
-                                                            y: -image.extent.minY))
+            image = image.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h))
         }
 
-        if turns != 0 {
-            // CoreImage has Y pointing up, so clockwise rotation is negative radians.
-            let angle = -CGFloat(turns) * (.pi / 2.0)
-            image = image.transformed(by: CGAffineTransform(rotationAngle: angle))
-            image = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX,
-                                                            y: -image.extent.minY))
+        switch turns {
+        case 1: // 90° clockwise in CoreImage Y-up space
+            image = image.transformed(by: CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: w))
+            swap(&w, &h)
+        case 2: // 180°
+            image = image.transformed(by: CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: w, ty: h))
+        case 3: // 270° clockwise (90° CCW)
+            image = image.transformed(by: CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: h, ty: 0))
+            swap(&w, &h)
+        default:
+            break
         }
 
-        let outW = max(2, Int(image.extent.width.rounded()) & ~1)
-        let outH = max(2, Int(image.extent.height.rounded()) & ~1)
+        stateLock.lock()
+        let active = isActive
+        stateLock.unlock()
+        guard active else {
+            // Never submit Metal GPU work while backgrounded
+            return (pixelBuffer, image)
+        }
+
+        let outW = max(2, Int(w) & ~1)
+        let outH = max(2, Int(h) & ~1)
 
         guard let outBuf = dequeueBuffer(width: outW, height: outH) else {
             return (pixelBuffer, image)
         }
 
-        ciContext.render(image, to: outBuf)
+        let bounds = CGRect(x: 0, y: 0, width: outW, height: outH)
+        ciContext.render(image, to: outBuf, bounds: bounds, colorSpace: image.colorSpace ?? colorSpace)
         return (outBuf, image)
     }
 
@@ -94,6 +118,11 @@ final class VideoProcessor {
         guard let pool else { return nil }
         var pb: CVPixelBuffer?
         let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb)
-        return status == kCVReturnSuccess ? pb : nil
+        guard status == kCVReturnSuccess, let buffer = pb else { return nil }
+
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        return buffer
     }
 }

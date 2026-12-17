@@ -48,8 +48,9 @@ struct LanCamProtocol {
 
     static func parseHeader(_ data: Data) -> (type: LanCamPacketType, flags: UInt8, seq: UInt32, timestampMs: UInt32, payloadLen: UInt32)? {
         guard data.count >= headerSize else { return nil }
-        guard data[0] == magic0, data[1] == magic1, data[2] == version else { return nil }
-        guard let type = LanCamPacketType(rawValue: data[3]) else { return nil }
+        let base = data.startIndex
+        guard data[base] == magic0, data[base + 1] == magic1, data[base + 2] == version else { return nil }
+        guard let type = LanCamPacketType(rawValue: data[base + 3]) else { return nil }
 
         let flagsSeq = data.readUInt32BE(at: 4)
         let flags = UInt8((flagsSeq >> 24) & 0xFF)
@@ -71,10 +72,11 @@ struct LanCamProtocol {
 
 private extension Data {
     func readUInt32BE(at offset: Int) -> UInt32 {
-        let b0 = UInt32(self[offset]) << 24
-        let b1 = UInt32(self[offset + 1]) << 16
-        let b2 = UInt32(self[offset + 2]) << 8
-        let b3 = UInt32(self[offset + 3])
+        let base = startIndex + offset
+        let b0 = UInt32(self[base]) << 24
+        let b1 = UInt32(self[base + 1]) << 16
+        let b2 = UInt32(self[base + 2]) << 8
+        let b3 = UInt32(self[base + 3])
         return b0 | b1 | b2 | b3
     }
 }

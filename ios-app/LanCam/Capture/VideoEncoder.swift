@@ -13,9 +13,10 @@ final class VideoEncoder {
     private var fps: Int = 60
     private var bitrateBps: Int = 12_000_000
     private var isHEVC: Bool = false
-    private var forceNextKeyframe = true
 
-    private let lock = NSLock()
+    private let sessionLock = NSLock()
+    private let keyframeLock = NSLock()
+    private var forceNextKeyframe = true
     private static let startCode = Data([0x00, 0x00, 0x00, 0x01])
 
     deinit {
@@ -23,7 +24,7 @@ final class VideoEncoder {
     }
 
     func configure(fps: Int, bitrateMbps: Double, isHEVC: Bool) {
-        lock.lock()
+        sessionLock.lock()
         let newBitrate = max(1_000_000, Int(bitrateMbps * 1_000_000.0))
         let needsReset = (self.isHEVC != isHEVC) || (self.fps != fps)
         self.fps = fps
@@ -35,37 +36,40 @@ final class VideoEncoder {
         } else if let s = session {
             applyBitrateLocked(s)
         }
-        forceNextKeyframe = true
-        lock.unlock()
+        sessionLock.unlock()
+
+        requestKeyframe()
     }
 
     func requestKeyframe() {
-        lock.lock()
+        keyframeLock.lock()
         forceNextKeyframe = true
-        lock.unlock()
+        keyframeLock.unlock()
     }
 
     func invalidate() {
-        lock.lock()
+        sessionLock.lock()
         teardownLocked()
-        lock.unlock()
+        sessionLock.unlock()
     }
 
     func encode(pixelBuffer: CVPixelBuffer, pts: CMTime) {
         let w = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let h = Int32(CVPixelBufferGetHeight(pixelBuffer))
+        guard w > 0, h > 0 else { return }
 
-        lock.lock()
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+
         if session == nil || width != w || height != h {
             createSessionLocked(width: w, height: h)
         }
-        guard let session else {
-            lock.unlock()
-            return
-        }
+        guard let session else { return }
+
+        keyframeLock.lock()
         let needIDR = forceNextKeyframe
         forceNextKeyframe = false
-        lock.unlock()
+        keyframeLock.unlock()
 
         var frameProps: CFDictionary?
         if needIDR {
@@ -148,7 +152,7 @@ final class VideoEncoder {
         self.session = s
         self.width = width
         self.height = height
-        self.forceNextKeyframe = true
+        requestKeyframe()
     }
 
     private func applyBitrateLocked(_ s: VTCompressionSession) {
@@ -200,18 +204,19 @@ final class VideoEncoder {
         let codecType = CMFormatDescriptionGetMediaSubType(formatDesc)
         let frameIsHEVC = (codecType == kCMVideoCodecType_HEVC)
 
+        var nalHeaderLen: Int32 = 4
         var annexB = Data()
         annexB.reserveCapacity(65_536)
 
         // Prepend parameter sets (VPS/SPS/PPS) before every keyframe for instant decoder lock
-        if isKeyframe {
-            if frameIsHEVC {
-                var paramCount = 0
-                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
-                    formatDesc, parameterSetIndex: 0,
-                    parameterSetPointerOut: nil, parameterSetSizeOut: nil,
-                    parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: nil
-                )
+        if frameIsHEVC {
+            var paramCount = 0
+            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                formatDesc, parameterSetIndex: 0,
+                parameterSetPointerOut: nil, parameterSetSizeOut: nil,
+                parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: &nalHeaderLen
+            )
+            if isKeyframe {
                 for idx in 0..<paramCount {
                     var ptr: UnsafePointer<UInt8>?
                     var size = 0
@@ -224,13 +229,15 @@ final class VideoEncoder {
                         annexB.append(ptr, count: size)
                     }
                 }
-            } else {
-                var paramCount = 0
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                    formatDesc, parameterSetIndex: 0,
-                    parameterSetPointerOut: nil, parameterSetSizeOut: nil,
-                    parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: nil
-                )
+            }
+        } else {
+            var paramCount = 0
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                formatDesc, parameterSetIndex: 0,
+                parameterSetPointerOut: nil, parameterSetSizeOut: nil,
+                parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: &nalHeaderLen
+            )
+            if isKeyframe {
                 for idx in 0..<paramCount {
                     var ptr: UnsafePointer<UInt8>?
                     var size = 0
@@ -246,36 +253,63 @@ final class VideoEncoder {
             }
         }
 
+        let headerBytes = max(1, min(4, Int(nalHeaderLen)))
+
         // Convert length-prefixed AVCC/HVCC NAL units into Annex-B start-code NAL units
+        var lengthAtOffset = 0
         var totalLength = 0
         var dataPointer: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(
+        let ptrStatus = CMBlockBufferGetDataPointer(
             dataBuffer,
             atOffset: 0,
-            lengthAtOffsetOut: nil,
+            lengthAtOffsetOut: &lengthAtOffset,
             totalLengthOut: &totalLength,
             dataPointerOut: &dataPointer
-        ) == kCMBlockBufferNoErr, let basePtr = dataPointer else {
-            return
-        }
+        )
+        guard ptrStatus == kCMBlockBufferNoErr, totalLength > 0 else { return }
 
-        var offset = 0
-        while offset + 4 <= totalLength {
-            var naluLenBE: UInt32 = 0
-            memcpy(&naluLenBE, basePtr + offset, 4)
-            let naluLen = Int(UInt32(bigEndian: naluLenBE))
-            offset += 4
-            guard naluLen > 0, offset + naluLen <= totalLength else { break }
-
-            annexB.append(Self.startCode)
-            basePtr.advanced(by: offset).withMemoryRebound(to: UInt8.self, capacity: naluLen) { u8Ptr in
-                annexB.append(u8Ptr, count: naluLen)
+        if let basePtr = dataPointer, lengthAtOffset == totalLength {
+            basePtr.withMemoryRebound(to: UInt8.self, capacity: totalLength) { u8Ptr in
+                appendLengthPrefixedNALUs(base: u8Ptr, totalLength: totalLength, headerBytes: headerBytes, into: &annexB)
             }
-            offset += naluLen
+        } else {
+            // Safe fallback if CMBlockBuffer is non-contiguous
+            var contiguous = [UInt8](repeating: 0, count: totalLength)
+            let copyStatus = CMBlockBufferCopyDataBytes(
+                dataBuffer,
+                atOffset: 0,
+                dataLength: totalLength,
+                destination: &contiguous
+            )
+            guard copyStatus == kCMBlockBufferNoErr else { return }
+            contiguous.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    appendLengthPrefixedNALUs(base: base, totalLength: totalLength, headerBytes: headerBytes, into: &annexB)
+                }
+            }
         }
 
         if !annexB.isEmpty {
             onEncodedFrame?(annexB, isKeyframe, frameIsHEVC, encodeMs)
+        }
+    }
+
+    private func appendLengthPrefixedNALUs(base: UnsafePointer<UInt8>,
+                                           totalLength: Int,
+                                           headerBytes: Int,
+                                           into annexB: inout Data) {
+        var offset = 0
+        while offset + headerBytes <= totalLength {
+            var naluLen = 0
+            for b in 0..<headerBytes {
+                naluLen = (naluLen << 8) | Int(base[offset + b])
+            }
+            offset += headerBytes
+            guard naluLen > 0, offset + naluLen <= totalLength else { break }
+
+            annexB.append(Self.startCode)
+            annexB.append(base.advanced(by: offset), count: naluLen)
+            offset += naluLen
         }
     }
 }

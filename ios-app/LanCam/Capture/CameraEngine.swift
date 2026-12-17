@@ -30,26 +30,27 @@ final class CameraEngine: NSObject, ObservableObject {
     private let streamClient = StreamClient()
 
     private var displayZoomDivisor: CGFloat = 1.0
-    private var emaEncodeMs: Double = 0.0
     private var healthTimer: Timer?
+    private var hasStarted = false
     private var hasAttemptedAutoConnect = false
 
-    // Thread-safe snapshot of hot-path transform/audio settings
+    // Thread-safe snapshot of hot-path transform/audio/metrics state
     private let configLock = NSLock()
     private var hotFlipV = false
     private var hotFlipH = false
     private var hotRotTurns = 0
     private var hotAudioEnabled = true
+    private var emaEncodeMs: Double = 0.0
     private var lastSentWidth = 0
     private var lastSentHeight = 0
 
     @Published var permissionsGranted = false
     @Published var permissionError: String?
 
-    init(settings: AppSettings, telemetry: TelemetryModel) {
+    init(settings: AppSettings, telemetry: TelemetryModel, bonjour: BonjourBrowser = BonjourBrowser()) {
         self.settings = settings
         self.telemetry = telemetry
-        self.bonjour = BonjourBrowser()
+        self.bonjour = bonjour
         self.processor = VideoProcessor()
         self.previewRenderer = MetalPreviewRenderer(device: processor.mtlDevice, ciContext: processor.ciContext)
         super.init()
@@ -62,7 +63,12 @@ final class CameraEngine: NSObject, ObservableObject {
 
     @MainActor
     func start() {
+        guard !hasStarted else { return }
+        hasStarted = true
+
         UIApplication.shared.isIdleTimerDisabled = true
+        processor.setActive(true)
+        previewRenderer.setActive(true)
         bonjour.start()
         telemetry.refreshDeviceHealth()
 
@@ -92,7 +98,10 @@ final class CameraEngine: NSObject, ObservableObject {
 
     @MainActor
     func stop() {
+        hasStarted = false
         UIApplication.shared.isIdleTimerDisabled = false
+        processor.setActive(false)
+        previewRenderer.setActive(false)
         healthTimer?.invalidate()
         healthTimer = nil
         bonjour.stop()
@@ -104,6 +113,43 @@ final class CameraEngine: NSObject, ObservableObject {
             self?.videoEncoder.invalidate()
             self?.audioEncoder.invalidate()
         }
+    }
+
+    @MainActor
+    func handleSceneInactive(isBackground: Bool) {
+        // Immediately prevent any Metal GPU submissions while inactive/backgrounded
+        processor.setActive(false)
+        previewRenderer.setActive(false)
+        if isBackground {
+            UIApplication.shared.isIdleTimerDisabled = false
+            sessionQueue.async { [weak self] in
+                if self?.session.isRunning == true {
+                    self?.session.stopRunning()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func handleSceneActive() {
+        UIApplication.shared.isIdleTimerDisabled = true
+        processor.setActive(true)
+        previewRenderer.setActive(true)
+        telemetry.refreshDeviceHealth()
+
+        if hasStarted && permissionsGranted {
+            sessionQueue.async { [weak self] in
+                guard let self else { return }
+                if !self.session.isRunning && self.videoInput != nil {
+                    self.session.startRunning()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func setPreviewEnabled(_ enabled: Bool) {
+        previewRenderer.setPreviewEnabled(enabled)
     }
 
     // MARK: - Streaming Connection
@@ -162,6 +208,7 @@ final class CameraEngine: NSObject, ObservableObject {
     func applyTransformSettings() {
         syncHotConfig()
         videoEncoder.requestKeyframe()
+        streamClient.updateHello(buildHelloPayload())
     }
 
     @MainActor
@@ -198,8 +245,9 @@ final class CameraEngine: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self, let dev = self.activeVideoDevice else { return }
             let rawTarget = displayZoom * self.displayZoomDivisor
-            let clamped = max(dev.minAvailableVideoZoomFactor,
-                              min(min(dev.maxAvailableVideoZoomFactor, 12.0), rawTarget))
+            let minZ = dev.minAvailableVideoZoomFactor
+            let maxZ = max(minZ, min(min(dev.maxAvailableVideoZoomFactor, dev.activeFormat.videoMaxZoomFactor), 12.0))
+            let clamped = max(minZ, min(maxZ, rawTarget))
             do {
                 try dev.lockForConfiguration()
                 dev.videoZoomFactor = clamped
@@ -241,11 +289,11 @@ final class CameraEngine: NSObject, ObservableObject {
             guard let dev = self?.activeVideoDevice else { return }
             do {
                 try dev.lockForConfiguration()
-                if dev.isFocusPointOfInterestSupported {
+                if dev.isFocusPointOfInterestSupported, dev.isFocusModeSupported(.autoFocus) {
                     dev.focusPointOfInterest = normalizedPoint
                     dev.focusMode = .autoFocus
                 }
-                if dev.isExposurePointOfInterestSupported {
+                if dev.isExposurePointOfInterestSupported, dev.isExposureModeSupported(.autoExpose) {
                     dev.exposurePointOfInterest = normalizedPoint
                     dev.exposureMode = .autoExpose
                 }
@@ -321,7 +369,9 @@ final class CameraEngine: NSObject, ObservableObject {
     private func wireCallbacks() {
         videoEncoder.onEncodedFrame = { [weak self] data, isKeyframe, isHEVC, encodeMs in
             guard let self else { return }
+            self.configLock.lock()
             self.emaEncodeMs = self.emaEncodeMs <= 0.001 ? encodeMs : (self.emaEncodeMs * 0.85 + encodeMs * 0.15)
+            self.configLock.unlock()
             self.streamClient.sendVideoFrame(data, isKeyframe: isKeyframe, isHEVC: isHEVC)
         }
 
@@ -350,7 +400,9 @@ final class CameraEngine: NSObject, ObservableObject {
 
         streamClient.onTxMetrics = { [weak self] vMbps, aKbps, fps in
             guard let self else { return }
+            self.configLock.lock()
             let enc = self.emaEncodeMs
+            self.configLock.unlock()
             Task { @MainActor [weak self] in
                 self?.telemetry.txVideoMbps = vMbps
                 self?.telemetry.txAudioKbps = aKbps
@@ -377,6 +429,7 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
+    @MainActor
     private func buildHelloPayload() -> HelloConfigPayload {
         let turns = ((settings.rotationQuarterTurns % 4) + 4) % 4
         let swapped = (turns % 2 == 1)
@@ -425,6 +478,7 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     private func configureAudioSession() {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
         let audioSession = AVAudioSession.sharedInstance()
         do {
             // .measurement mode keeps flat 48 kHz studio response without voice-call bandwidth squeezing
@@ -435,6 +489,7 @@ final class CameraEngine: NSObject, ObservableObject {
         } catch {}
     }
 
+    @MainActor
     private func configureSession() {
         let lens = settings.cameraLens
         let res = settings.resolution
@@ -455,6 +510,8 @@ final class CameraEngine: NSObject, ObservableObject {
             // Remove previous inputs
             if let oldV = self.videoInput { self.session.removeInput(oldV) }
             if let oldA = self.audioInput { self.session.removeInput(oldA) }
+            self.videoInput = nil
+            self.audioInput = nil
 
             guard let cam = self.selectCamera(for: lens),
                   let vIn = try? AVCaptureDeviceInput(device: cam),
@@ -472,19 +529,22 @@ final class CameraEngine: NSObject, ObservableObject {
             // Virtual Dual-Wide starts at 0.5x (zoomFactor 1.0); default to 1.0x Wide (zoomFactor 2.0)
             let isDualWide = (cam.deviceType == .builtInDualWideCamera || cam.deviceType == .builtInTripleCamera)
             self.displayZoomDivisor = isDualWide ? 2.0 : (cam.deviceType == .builtInUltraWideCamera ? 2.0 : 1.0)
-            let initialRawZoom = isDualWide ? min(cam.maxAvailableVideoZoomFactor, 2.0) : 1.0
+            let minZ = cam.minAvailableVideoZoomFactor
+            let maxZ = max(minZ, min(cam.maxAvailableVideoZoomFactor, cam.activeFormat.videoMaxZoomFactor))
+            let initialRawZoom = isDualWide ? min(maxZ, 2.0) : minZ
             do {
                 try cam.lockForConfiguration()
-                cam.videoZoomFactor = max(cam.minAvailableVideoZoomFactor, initialRawZoom)
+                cam.videoZoomFactor = max(minZ, min(maxZ, initialRawZoom))
                 cam.unlockForConfiguration()
             } catch {}
 
-            let minDisp = cam.minAvailableVideoZoomFactor / self.displayZoomDivisor
-            let maxDisp = min(cam.maxAvailableVideoZoomFactor, 10.0) / self.displayZoomDivisor
+            let minDisp = minZ / self.displayZoomDivisor
+            let maxDisp = min(maxZ, 10.0) / self.displayZoomDivisor
             let curDisp = cam.videoZoomFactor / self.displayZoomDivisor
 
-            // Add microphone input if authorized
-            if let mic = AVCaptureDevice.default(for: .audio),
+            // Add microphone input only if authorized
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+               let mic = AVCaptureDevice.default(for: .audio),
                let aIn = try? AVCaptureDeviceInput(device: mic),
                self.session.canAddInput(aIn) {
                 self.session.addInput(aIn)
@@ -517,7 +577,7 @@ final class CameraEngine: NSObject, ObservableObject {
             }
 
             // Configure audio output
-            if !self.session.outputs.contains(self.audioOutput) {
+            if self.audioInput != nil, !self.session.outputs.contains(self.audioOutput) {
                 self.audioOutput.setSampleBufferDelegate(self, queue: self.audioOutputQueue)
                 if self.session.canAddOutput(self.audioOutput) {
                     self.session.addOutput(self.audioOutput)
@@ -536,7 +596,7 @@ final class CameraEngine: NSObject, ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.telemetry.minZoom = minDisp
-                self.telemetry.maxZoom = max(minDisp + 0.5, maxDisp)
+                self.telemetry.maxZoom = max(minDisp, maxDisp)
                 self.telemetry.currentZoom = curDisp
                 self.telemetry.torchLevel = 0
                 self.telemetry.focusExposureLocked = false
@@ -548,42 +608,54 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     private func applyCameraFormat(device: AVCaptureDevice, targetW: Int, targetH: Int, targetFps: Int) {
-        var bestFormat: AVCaptureDevice.Format?
-        var bestScore = Int.max
+        func findBestFormat(requireFps: Bool) -> AVCaptureDevice.Format? {
+            var bestFormat: AVCaptureDevice.Format?
+            var bestScore = Int.max
 
-        for fmt in device.formats {
-            let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
-            let w = Int(dims.width)
-            let h = Int(dims.height)
-            let supportsFps = fmt.videoSupportedFrameRateRanges.contains {
-                $0.maxFrameRate >= Double(targetFps) - 0.5
-            }
-            guard supportsFps else { continue }
+            for fmt in device.formats {
+                let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+                let w = Int(dims.width)
+                let h = Int(dims.height)
+                let maxRate = fmt.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
+                if requireFps && maxRate < Double(targetFps) - 0.5 {
+                    continue
+                }
 
-            // Prefer exact resolution match and NV12 (420v / 420f)
-            let subType = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
-            let isNV12 = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-                          subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
-            let dimPenalty = abs(w - targetW) + abs(h - targetH)
-            let score = dimPenalty * 10 + (isNV12 ? 0 : 500)
-            if score < bestScore {
-                bestScore = score
-                bestFormat = fmt
+                // Prefer exact resolution match, NV12 (420v/420f), and standard video (avoid 240fps narrow-FOV slo-mo)
+                let subType = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
+                let isNV12 = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                              subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+                let dimPenalty = abs(w - targetW) + abs(h - targetH)
+                let sloMoPenalty = maxRate > 65.0 ? 200 : 0
+                let score = dimPenalty * 10 + (isNV12 ? 0 : 500) + sloMoPenalty
+                if score < bestScore {
+                    bestScore = score
+                    bestFormat = fmt
+                }
             }
+            return bestFormat
         }
 
-        guard let chosen = bestFormat else { return }
-        let clampedFps = min(
-            Double(targetFps),
-            chosen.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 30.0
-        )
-        let frameDuration = CMTime(value: 1, timescale: CMTimeScale(clampedFps.rounded()))
+        guard let chosen = findBestFormat(requireFps: true) ?? findBestFormat(requireFps: false) else {
+            return
+        }
+
+        // Find the AVFrameRateRange that best covers targetFps and clamp CMTime strictly inside it
+        // (setting a duration outside the supported range throws an Objective-C NSInvalidArgumentException).
+        let targetRate = Double(targetFps)
+        let matchingRange = chosen.videoSupportedFrameRateRanges.first {
+            $0.minFrameRate <= targetRate + 0.5 && $0.maxFrameRate >= targetRate - 0.5
+        } ?? chosen.videoSupportedFrameRateRanges.max(by: { $0.maxFrameRate < $1.maxFrameRate })
 
         do {
             try device.lockForConfiguration()
             device.activeFormat = chosen
-            device.activeVideoMinFrameDuration = frameDuration
-            device.activeVideoMaxFrameDuration = frameDuration
+            if let range = matchingRange {
+                let desired = CMTime(value: 1, timescale: CMTimeScale(max(1, targetFps)))
+                let clamped = CMTimeMaximum(range.minFrameDuration, CMTimeMinimum(range.maxFrameDuration, desired))
+                device.activeVideoMinFrameDuration = clamped
+                device.activeVideoMaxFrameDuration = clamped
+            }
             device.unlockForConfiguration()
         } catch {}
     }
@@ -611,7 +683,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
                 rotationQuarterTurns: rotTurns
             )
 
-            // Always update live WYSIWYG Metal preview
+            // Always update live WYSIWYG Metal preview (coalesced onto main thread)
             previewRenderer.update(image: processed.image)
 
             let w = CVPixelBufferGetWidth(processed.buffer)

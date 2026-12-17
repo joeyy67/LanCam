@@ -1,8 +1,11 @@
 import SwiftUI
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     @StateObject private var settings: AppSettings
     @StateObject private var telemetry: TelemetryModel
+    @StateObject private var bonjour: BonjourBrowser
     @StateObject private var engine: CameraEngine
 
     @State private var showSettings = false
@@ -14,9 +17,11 @@ struct ContentView: View {
     init() {
         let s = AppSettings()
         let t = TelemetryModel()
-        let e = CameraEngine(settings: s, telemetry: t)
+        let b = BonjourBrowser()
+        let e = CameraEngine(settings: s, telemetry: t, bonjour: b)
         _settings = StateObject(wrappedValue: s)
         _telemetry = StateObject(wrappedValue: t)
+        _bonjour = StateObject(wrappedValue: b)
         _engine = StateObject(wrappedValue: e)
     }
 
@@ -96,7 +101,7 @@ struct ContentView: View {
                         TelemetryHUD(telemetry: telemetry, settings: settings)
                         Spacer()
                         // Quick Bonjour server badge when discovered & idle
-                        if !telemetry.connectionState.isActive, let first = engine.bonjour.servers.first {
+                        if !telemetry.connectionState.isActive, let first = bonjour.servers.first {
                             Button {
                                 engine.connectToServer(first)
                             } label: {
@@ -116,8 +121,10 @@ struct ContentView: View {
                     Spacer()
 
                     VStack(spacing: 10) {
-                        ZoomControlView(telemetry: telemetry) { zoom in
-                            engine.setDisplayZoom(zoom)
+                        if telemetry.maxZoom > telemetry.minZoom + 0.05 {
+                            ZoomControlView(telemetry: telemetry) { zoom in
+                                engine.setDisplayZoom(zoom)
+                            }
                         }
 
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -174,7 +181,7 @@ struct ContentView: View {
             SettingsSheet(
                 settings: settings,
                 telemetry: telemetry,
-                bonjour: engine.bonjour,
+                bonjour: bonjour,
                 engine: engine
             )
         }
@@ -184,7 +191,22 @@ struct ContentView: View {
         .onDisappear {
             engine.stop()
         }
-        .onReceive(engine.bonjour.$servers) { servers in
+        .onChange(of: oledBlackout) { dimmed in
+            engine.setPreviewEnabled(!dimmed)
+        }
+        .onChange(of: scenePhase) { newPhase in
+            switch newPhase {
+            case .active:
+                engine.handleSceneActive()
+            case .inactive:
+                engine.handleSceneInactive(isBackground: false)
+            case .background:
+                engine.handleSceneInactive(isBackground: true)
+            @unknown default:
+                break
+            }
+        }
+        .onReceive(bonjour.$servers) { servers in
             engine.tryAutoConnectIfNeeded(discovered: servers)
         }
     }

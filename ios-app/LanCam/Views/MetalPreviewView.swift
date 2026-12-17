@@ -11,6 +11,9 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate {
     private let lock = NSLock()
     private var latestImage: CIImage?
     private weak var mtkView: MTKView?
+    private var drawPending = false
+    private var isActive = true
+    private var isPreviewEnabled = true
 
     init(device: MTLDevice?, ciContext: CIContext) {
         self.ciContext = ciContext
@@ -19,25 +22,72 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate {
     }
 
     func attach(to view: MTKView) {
+        lock.lock()
         self.mtkView = view
+        lock.unlock()
         view.delegate = self
+    }
+
+    func setActive(_ active: Bool) {
+        lock.lock()
+        isActive = active
+        if !active {
+            drawPending = false
+        }
+        lock.unlock()
+    }
+
+    func setPreviewEnabled(_ enabled: Bool) {
+        lock.lock()
+        isPreviewEnabled = enabled
+        let shouldRedraw = enabled && isActive && latestImage != nil && !drawPending
+        if shouldRedraw { drawPending = true }
+        lock.unlock()
+
+        if shouldRedraw {
+            dispatchMainDraw()
+        }
     }
 
     func update(image: CIImage) {
         lock.lock()
         latestImage = image
+        let shouldDispatch = isActive && isPreviewEnabled && !drawPending
+        if shouldDispatch {
+            drawPending = true
+        }
         lock.unlock()
-        mtkView?.draw()
+
+        if shouldDispatch {
+            dispatchMainDraw()
+        }
+    }
+
+    private func dispatchMainDraw() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.drawPending = false
+            let active = self.isActive && self.isPreviewEnabled
+            let view = self.mtkView
+            self.lock.unlock()
+
+            guard active, let view, view.window != nil else { return }
+            view.draw()
+        }
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
         lock.lock()
+        let active = isActive && isPreviewEnabled
         let img = latestImage
         lock.unlock()
 
-        guard let image = img,
+        guard active,
+              view.window != nil,
+              let image = img,
               let commandQueue,
               let drawable = view.currentDrawable,
               let commandBuffer = commandQueue.makeCommandBuffer() else {

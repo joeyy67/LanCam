@@ -33,12 +33,14 @@ struct ZoomControlView: View {
                 .buttonStyle(.plain)
             }
 
+            let sliderMin = Double(telemetry.minZoom)
+            let sliderMax = Double(max(telemetry.minZoom + 0.1, telemetry.maxZoom))
             Slider(
                 value: Binding(
-                    get: { Double(telemetry.currentZoom) },
+                    get: { min(sliderMax, max(sliderMin, Double(telemetry.currentZoom))) },
                     set: { onSelectZoom(CGFloat($0)) }
                 ),
-                in: Double(telemetry.minZoom)...Double(max(telemetry.minZoom + 0.5, telemetry.maxZoom))
+                in: sliderMin...sliderMax
             )
             .tint(.yellow)
             .frame(maxWidth: 130)

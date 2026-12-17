@@ -52,7 +52,7 @@ struct SettingsSheet: View {
 
                     HStack {
                         Text("Port")
-                        TextField("5942", value: $settings.port, format: .number)
+                        TextField("5942", value: $settings.port, format: .number.grouping(.never))
                             .keyboardType(.numberPad)
                             .multilineTextAlignment(.trailing)
                     }
@@ -120,8 +120,10 @@ struct SettingsSheet: View {
                                 .font(.body.monospacedDigit())
                                 .foregroundColor(.cyan)
                         }
-                        Slider(value: $settings.videoBitrateMbps, in: 4...30, step: 1) { _ in
-                            engine.applyEncoderSettings()
+                        Slider(value: $settings.videoBitrateMbps, in: 4...30, step: 1) { editing in
+                            if !editing {
+                                engine.applyEncoderSettings()
+                            }
                         }
                     }
 
@@ -158,8 +160,10 @@ struct SettingsSheet: View {
                             Text(String(format: "%.1fx", settings.micGain))
                                 .font(.body.monospacedDigit())
                         }
-                        Slider(value: $settings.micGain, in: 0.5...3.0, step: 0.1) { _ in
-                            engine.applyEncoderSettings()
+                        Slider(value: $settings.micGain, in: 0.5...3.0, step: 0.1) { editing in
+                            if !editing {
+                                engine.applyEncoderSettings()
+                            }
                         }
                     }
                 } header: {

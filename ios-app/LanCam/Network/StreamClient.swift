@@ -19,12 +19,15 @@ final class StreamClient {
     var onTxMetrics: ((Double, Double, Double) -> Void)? // videoMbps, audioKbps, fps
     var onKeyframeRequested: (() -> Void)?
 
+    private static let maxIncomingPayload = 1_048_576
+
     private let queue = DispatchQueue(label: "io.lancam.stream", qos: .userInteractive)
     private var connection: NWConnection?
     private var pingTimer: DispatchSourceTimer?
     private var currentTarget: Target?
     private var shouldReconnect = false
     private var isConnected = false
+    private var generation: UInt64 = 0
 
     private let lock = NSLock()
     private var inFlightVideo = 0
@@ -65,8 +68,11 @@ final class StreamClient {
         queue.async { [weak self] in
             guard let self else { return }
             self.pendingHello = hello
-            if self.isConnected {
-                self.sendHelloLocked(hello)
+            self.lock.lock()
+            let conn = self.isConnected ? self.connection : nil
+            self.lock.unlock()
+            if let conn {
+                self.sendHello(hello, over: conn)
             }
         }
     }
@@ -114,11 +120,13 @@ final class StreamClient {
         conn.send(content: packet, completion: .contentProcessed { [weak self] err in
             guard let self else { return }
             self.lock.lock()
-            self.inFlightVideo = max(0, self.inFlightVideo - 1)
-            if err == nil {
-                self.winVideoBytes += UInt64(packet.count)
-                self.winVideoFrames += 1
-                self.maybeFlushTxMetricsLocked()
+            if self.connection === conn {
+                self.inFlightVideo = max(0, self.inFlightVideo - 1)
+                if err == nil {
+                    self.winVideoBytes += UInt64(packet.count)
+                    self.winVideoFrames += 1
+                    self.maybeFlushTxMetricsLocked()
+                }
             }
             self.lock.unlock()
         })
@@ -151,8 +159,10 @@ final class StreamClient {
             guard let self else { return }
             if err == nil {
                 self.lock.lock()
-                self.winAudioBytes += UInt64(packet.count)
-                self.maybeFlushTxMetricsLocked()
+                if self.connection === conn {
+                    self.winAudioBytes += UInt64(packet.count)
+                    self.maybeFlushTxMetricsLocked()
+                }
                 self.lock.unlock()
             }
         })
@@ -160,8 +170,16 @@ final class StreamClient {
 
     // MARK: - Private
 
+    private func isCurrentConnection(_ conn: NWConnection) -> Bool {
+        lock.lock()
+        let match = (self.connection === conn)
+        lock.unlock()
+        return match
+    }
+
     private func openConnection(target: Target) {
         teardownConnection()
+        generation &+= 1
         onStateChanged?(.connecting(target.label))
 
         let tcpOptions = NWProtocolTCP.Options()
@@ -198,7 +216,7 @@ final class StreamClient {
         lock.unlock()
 
         conn.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+            guard let self, self.isCurrentConnection(conn) else { return }
             switch state {
             case .ready:
                 self.lock.lock()
@@ -206,7 +224,7 @@ final class StreamClient {
                 self.lock.unlock()
                 self.onStateChanged?(.connected(target.label))
                 if let hello = self.pendingHello {
-                    self.sendHelloLocked(hello)
+                    self.sendHello(hello, over: conn)
                 }
                 self.onKeyframeRequested?()
                 self.startPingTimer()
@@ -216,7 +234,7 @@ final class StreamClient {
                 self.onStateChanged?(.connecting("\(target.label) (\(err.localizedDescription))"))
 
             case .failed(let err):
-                self.handleDisconnect(errorText: err.localizedDescription)
+                self.handleDisconnect(errorText: err.localizedDescription, from: conn)
 
             case .cancelled:
                 break
@@ -230,6 +248,7 @@ final class StreamClient {
     }
 
     private func teardownConnection() {
+        generation &+= 1
         pingTimer?.cancel()
         pingTimer = nil
 
@@ -244,12 +263,14 @@ final class StreamClient {
         old?.cancel()
     }
 
-    private func handleDisconnect(errorText: String) {
+    private func handleDisconnect(errorText: String, from conn: NWConnection) {
+        guard isCurrentConnection(conn) else { return }
         teardownConnection()
+        let gen = generation
         if shouldReconnect, let target = currentTarget {
             onStateChanged?(.connecting("Reconnecting…"))
             queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                guard let self, self.shouldReconnect else { return }
+                guard let self, self.shouldReconnect, self.generation == gen else { return }
                 self.openConnection(target: target)
             }
         } else {
@@ -257,9 +278,8 @@ final class StreamClient {
         }
     }
 
-    private func sendHelloLocked(_ hello: HelloConfigPayload) {
-        guard let conn = connection,
-              let json = try? JSONEncoder().encode(hello) else { return }
+    private func sendHello(_ hello: HelloConfigPayload, over conn: NWConnection) {
+        guard let json = try? JSONEncoder().encode(hello) else { return }
         let pkt = LanCamProtocol.buildPacket(
             type: .helloConfig,
             flags: 0,
@@ -301,13 +321,13 @@ final class StreamClient {
     private func receiveNextHeader(conn: NWConnection) {
         conn.receive(minimumIncompleteLength: LanCamProtocol.headerSize,
                      maximumLength: LanCamProtocol.headerSize) { [weak self] data, _, isComplete, err in
-            guard let self else { return }
+            guard let self, self.isCurrentConnection(conn) else { return }
             if err != nil || isComplete {
-                self.handleDisconnect(errorText: err?.localizedDescription ?? "Closed")
+                self.handleDisconnect(errorText: err?.localizedDescription ?? "Closed", from: conn)
                 return
             }
             guard let data, let hdr = LanCamProtocol.parseHeader(data) else {
-                self.handleDisconnect(errorText: "Bad frame")
+                self.handleDisconnect(errorText: "Bad frame", from: conn)
                 return
             }
             let plen = Int(hdr.payloadLen)
@@ -315,10 +335,14 @@ final class StreamClient {
                 self.receiveNextHeader(conn: conn)
                 return
             }
+            guard plen <= Self.maxIncomingPayload else {
+                self.handleDisconnect(errorText: "Oversized frame", from: conn)
+                return
+            }
             conn.receive(minimumIncompleteLength: plen, maximumLength: plen) { [weak self] body, _, done, err2 in
-                guard let self else { return }
+                guard let self, self.isCurrentConnection(conn) else { return }
                 if err2 != nil || done {
-                    self.handleDisconnect(errorText: err2?.localizedDescription ?? "Closed")
+                    self.handleDisconnect(errorText: err2?.localizedDescription ?? "Closed", from: conn)
                     return
                 }
                 if let body, hdr.type == .pongStats {

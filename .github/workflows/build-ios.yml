@@ -43,6 +43,29 @@ jobs:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             build
 
+      - name: Verify Info.plist privacy & Bonjour keys
+        working-directory: ios-app
+        run: |
+          python3 - <<'PY'
+          import plistlib, sys
+          p = plistlib.load(open("build/Build/Products/Release-iphoneos/LanCam.app/Info.plist", "rb"))
+          required = [
+              "NSCameraUsageDescription",
+              "NSMicrophoneUsageDescription",
+              "NSLocalNetworkUsageDescription",
+              "NSBonjourServices",
+              "UILaunchScreen",
+          ]
+          missing = [k for k in required if not p.get(k)]
+          if missing:
+              print("ERROR: Missing required Info.plist keys:", missing)
+              sys.exit(1)
+          if "_lancam._tcp" not in p["NSBonjourServices"]:
+              print("ERROR: _lancam._tcp missing from NSBonjourServices:", p["NSBonjourServices"])
+              sys.exit(1)
+          print("Verified Info.plist OK:", {k: p[k] for k in required})
+          PY
+
       - name: Package LanCam.ipa
         working-directory: ios-app
         run: |
